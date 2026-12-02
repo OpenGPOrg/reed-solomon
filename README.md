@@ -127,6 +127,12 @@ With two laptops on the same Wi-Fi/LAN, you can test the Kademlia DHT and passiv
 ### ⚠️ Important: Advertise Your Laptop's Actual LAN IP (Not `0.0.0.0`)
 In `src/rs_p2p/dht/kademlia.py`, passive nodes advertise `self.contact.host` to peers in the DHT. Either pass your LAN IP directly to `--host`, or bind `0.0.0.0` and pass your LAN IP to `--advertise-host` (e.g., `--host 0.0.0.0 --advertise-host 192.168.1.10`).
 
+### ⚠️ Important: Avoid Split-Brain DHTs With Multiple Seeds
+Once joined, every `PassivePeerServer` (`seed` or `peer`) is an identical Kademlia Server Mode node.
+- Start **only one** genesis node with `main.py seed` (no `--seeds`). Start all other passive nodes with `main.py peer --seeds <genesis_host:port>` — including any extra entry-point seeds you plan to pass to `opengp-active-node --passive-seeds`.
+- Launching `main.py seed` independently on two nodes without interconnecting them splits the DHT into two isolated islands (for example, a 4-node island and a 2-node island). Active workers calling `StoreCheckpoint` will fail with `Insufficient passive peers available: need 6 (1 local + 5 remote), found 4`, because `ActiveNodeClient` runs in Kademlia Client Mode (`role="active", port=0`) and intentionally never bridges disconnected passive overlays.
+- **To merge two already-split islands:** Stop the isolated seed, restart it with `main.py peer --node-id <id> --host ... --port ... --seeds <primary_seed>` (or clear stale `volunteer_storage/*/routing_table.json` files before restarting `peer` nodes pointing at the single genesis seed).
+
 ---
 
 ### Step-by-Step Test Across Two Laptops

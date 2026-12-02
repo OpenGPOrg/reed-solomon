@@ -30,6 +30,18 @@
 
 ---
 
+## Open Issues (Multi-Laptop Integration Findings)
+
+### 5. [Open] Multi-Seed Split-Brain & Startup Order Race (`main.py seed` / `PassivePeerServer`)
+- **Symptom:** Running two `main.py seed` nodes without linking them splits a 6-peer cluster into disconnected Kademlia islands (e.g., 4 peers in one routing table and 2 in the other). Active nodes bootstrapped with both seeds still hit `Insufficient passive peers available: need 6 ... found 4` during `StoreCheckpoint`, because Client-Mode active nodes (`role="active", port=0`) do not enter or bridge passive K-buckets.
+- **Root Cause:** `main.py seed` does not accept `--seeds`, and `PassivePeerServer.start()` only bootstraps configured seeds once on startup without retrying if other seeds come up later.
+
+### 6. [Open] Aggressive `grpc.min_reconnect_backoff_ms = 200` on Wi-Fi LAN (`src/rs_p2p/config.py`)
+- **Symptom:** Cross-laptop TCP handshakes over Wi-Fi (> 200 ms first RTT / ARP wake) can prematurely fail with `connect() timed out`.
+- **Root Cause:** In gRPC C-core, `grpc.min_reconnect_backoff_ms` sets `MIN_CONNECT_TIMEOUT` (normally `20000` ms), bounding how long gRPC waits for a single TCP `connect()` before aborting it.
+
+---
+
 ## Future Enhancements
 - **Optional Async `StoreCheckpoint` Mode:** Return immediately after staging raw activation payload on the passive relay while dispersing chunks asynchronously (for ultra-low-latency GPU pipelines that can trade synchronous durability confirmation).
 - **Automated Chunk Auto-Healing:** Background scrubbing loop on passive peers to detect missing/corrupt peer chunks and reconstruct/re-replicate degraded checkpoints.
