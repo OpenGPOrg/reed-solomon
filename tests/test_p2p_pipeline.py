@@ -1,21 +1,23 @@
-"""End-to-end integration test for decoupled Reed-Solomon P2P Storage & DHT."""
+"""End-to-end integration test for decoupled Reed-Solomon P2P Storage & KadDHT over py-libp2p."""
 
+from __future__ import annotations
+
+from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 import time
-from pathlib import Path
 
-# Add src to sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from rs_p2p.network.client import ActiveNodeClient
 from rs_p2p.network.peer_node import PassivePeerServer
 
 
-def run_integration_test():
+def run_integration_test() -> None:
     print("=" * 70)
-    print("RUNNING REED-SOLOMON P2P gRPC INTEGRATION TEST")
+    print("RUNNING REED-SOLOMON py-libp2p + KadDHT INTEGRATION TEST")
     print("=" * 70)
 
     temp_dir = Path(tempfile.mkdtemp(prefix="rs_p2p_test_"))
@@ -26,38 +28,35 @@ def run_integration_test():
         k = 4
         m = 2
         total_nodes = k + m
-        base_port = 9100
-        seed_endpoint = f"127.0.0.1:{base_port}"
 
-        # 1. Start 6 Passive Volunteer Peer Servers
-        print(
-            f"\n[1/5] Launching {total_nodes} Passive Peer Servers on ports "
-            f"{base_port}..{base_port + total_nodes - 1}..."
-        )
+        # 1. Start 6 Passive Volunteer Peer Servers over py-libp2p (TLS 1.3 + KadDHT SERVER)
+        print(f"\n[1/5] Launching {total_nodes} Passive Peer Servers (py-libp2p + TLS 1.3)...")
+        seed_addr = ""
         for i in range(total_nodes):
-            port = base_port + i
             node_id = f"volunteer_node_{i}"
             peer_dir = temp_dir / node_id
             peer = PassivePeerServer(
                 node_id_str=node_id,
                 host="127.0.0.1",
-                port=port,
+                port=0,
                 storage_dir=peer_dir,
             )
-            seeds = [seed_endpoint] if i > 0 else []
+            seeds = [seed_addr] if i > 0 else []
             peer.start(seed_endpoints=seeds)
+            if i == 0:
+                seed_addr = peer.primary_addr
             peers.append(peer)
 
-        time.sleep(0.5)
-        print("  ✓ All passive peers online and DHT bootstrapped.")
+        time.sleep(0.4)
+        print("  ✓ All passive peers online and KadDHT bootstrapped.")
 
-        # 2. Connect Active Node Client (Client Mode)
-        print("\n[2/5] Initializing Active Node Client (Kademlia Client Mode)...")
+        # 2. Connect Active Node Client (KadDHT CLIENT mode, zero listen ports)
+        print("\n[2/5] Initializing Active Node Client (KadDHT Client Mode)...")
         client = ActiveNodeClient(
-            seed_endpoints=[seed_endpoint],
+            seed_endpoints=[seed_addr],
             client_node_id="active_compute_A2",
         )
-        print("  ✓ Active Node Client connected to passive DHT overlay.")
+        print(f"  ✓ Active Node Client ({client.p2p.peer_id}) connected to passive overlay.")
 
         # 3. Offload Checkpoint Activation to a Random Passive Relay
         print("\n[3/5] Offloading Checkpoint Activation to Passive Storage Layer...")
@@ -79,27 +78,28 @@ def run_integration_test():
             metadata=tensor_meta,
         )
 
-        endpoints_used = {chk["endpoint"] for chk in manifest["chunks"]}
+        peer_ids_used = {chk["peer_id"] for chk in manifest["chunks"]}
         assert len(manifest["chunks"]) == total_nodes
-        assert len(endpoints_used) == total_nodes, (
-            f"Expected {total_nodes} distinct endpoints, got {endpoints_used}"
+        assert len(peer_ids_used) == total_nodes, (
+            f"Expected {total_nodes} distinct peer_ids, got {peer_ids_used}"
         )
-        assert manifest["chunks"][0]["endpoint"] == manifest["coordinator_endpoint"], (
+        assert manifest["chunks"][0]["peer_id"] == manifest["coordinator_peer_id"], (
             "Expected coordinator passive node to store chunk #0 locally"
         )
         for p in peers:
-            for c in p.dht.routing_table.all_contacts():
-                assert c.role == "passive" and c.port > 0, (
-                    f"Routing table polluted with non-server contact: {c}"
-                )
+            assert p.p2p is not None
+            rt_peers = p.p2p.dht_routing_table_peers()
+            assert client.p2p.peer_id not in rt_peers, (
+                f"Routing table on {p.node_id_str} polluted with ActiveNodeClient {client.p2p.peer_id}"
+            )
 
         print(
-            f"  ✓ Checkpoint offloaded via relay {manifest['coordinator_endpoint']}; "
-            f"dispersed across {len(endpoints_used)} distinct peers:"
+            f"  ✓ Checkpoint offloaded via relay {manifest['coordinator_peer_id']}; "
+            f"dispersed across {len(peer_ids_used)} distinct peers:"
         )
         for chk in manifest["chunks"]:
             print(
-                f"    - Chunk #{chk['chunk_index']} ({chk['chunk_type']}) -> {chk['endpoint']}"
+                f"    - Chunk #{chk['chunk_index']} ({chk['chunk_type']}) -> {chk['peer_id']}"
             )
 
         # 4. Simulate Failure: Stop m=2 passive peers INCLUDING original seed!
@@ -116,7 +116,7 @@ def run_integration_test():
             "\n[5/5] Restoring directly into fresh ActiveNodeClient B3 from surviving peers..."
         )
         restorer = ActiveNodeClient(
-            seed_endpoints=[f"127.0.0.1:{base_port + 2}"],
+            seed_endpoints=[peers[2].primary_addr],
             client_node_id="active_compute_B3",
         )
         restored_payload, restored_meta = restorer.receive_backup(
@@ -133,7 +133,6 @@ def run_integration_test():
         print("=" * 70)
         print("INTEGRATION TEST PASSED!")
         print("=" * 70)
-
     finally:
         if client is not None:
             client.close()
@@ -145,6 +144,11 @@ def run_integration_test():
             except Exception:
                 pass
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+    alive_p2p = [
+        t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("p2p-")
+    ]
+    assert not alive_p2p, f"Dangling p2p Trio threads after shutdown: {alive_p2p}"
 
 
 if __name__ == "__main__":

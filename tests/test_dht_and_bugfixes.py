@@ -1,28 +1,39 @@
-"""Unit & integration tests covering DHT correctness, bug fixes, and passive RAID offload."""
+"""Unit & integration tests covering DiskStorage, py-libp2p KadDHT, NAT Relay, and passive RAID."""
 
-from pathlib import Path
+from __future__ import annotations
+
 import hashlib
+import json
+from pathlib import Path
 import shutil
 import socket
 import sys
 import tempfile
 import threading
 import time
-import grpc
 
-# Add src to sys.path
+from libp2p.crypto.ed25519 import create_new_key_pair
+from libp2p.peer.id import ID
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from rs_p2p.config import NS_STORAGE_INDEX
-from rs_p2p.dht.kademlia import KademliaNode
-from rs_p2p.dht.node import Contact, RoutingTable, hash_key, int_to_hex, xor_distance
 from rs_p2p.network.client import ActiveNodeClient
 from rs_p2p.network.peer_node import PassivePeerServer
-from rs_p2p.proto import dht_pb2, dht_pb2_grpc
+from rs_p2p.p2p import P2PRelayServer, default_relay_limits, make_dht_target_key
 from rs_p2p.storage.disk import DiskStorage
 
 
-def test_atomic_disk_storage():
+def _random_peer_id() -> str:
+    kp = create_new_key_pair()
+    return str(ID.from_pubkey(kp.public_key))
+
+
+def _sha256_int(value: str) -> int:
+    return int.from_bytes(hashlib.sha256(value.encode("utf-8")).digest(), "big")
+
+
+def test_atomic_disk_storage() -> None:
     temp_dir = Path(tempfile.mkdtemp(prefix="rs_disk_test_"))
     try:
         disk = DiskStorage(temp_dir, node_id="disk_test")
@@ -32,7 +43,6 @@ def test_atomic_disk_storage():
         assert disk.has_chunk("chk_1_chunk_0") == (True, 11)
         assert list(temp_dir.glob("*.tmp")) == []
 
-        # Overwrite atomically
         disk.write_chunk("chk_1_chunk_0", b"updated-bytes")
         assert disk.read_chunk("chk_1_chunk_0") == b"updated-bytes"
         assert list(temp_dir.glob("*.tmp")) == []
@@ -48,48 +58,38 @@ def test_atomic_disk_storage():
     print("✓ test_atomic_disk_storage passed")
 
 
-def test_active_client_does_not_pollute_routing_table():
+def test_active_client_does_not_pollute_routing_table() -> None:
     temp_dir = Path(tempfile.mkdtemp(prefix="rs_pollution_test_"))
     peers = []
     client = None
-    ch = None
     try:
-        seed_ep = "127.0.0.1:9300"
-        p0 = PassivePeerServer("p0", host="127.0.0.1", port=9300, storage_dir=temp_dir / "p0")
-        p1 = PassivePeerServer("p1", host="127.0.0.1", port=9301, storage_dir=temp_dir / "p1")
+        p0 = PassivePeerServer("p0", host="127.0.0.1", port=0, storage_dir=temp_dir / "p0")
         p0.start()
-        p1.start(seed_endpoints=[seed_ep])
+        p1 = PassivePeerServer("p1", host="127.0.0.1", port=0, storage_dir=temp_dir / "p1")
+        p1.start(seed_endpoints=[p0.primary_addr])
         peers.extend([p0, p1])
 
-        client = ActiveNodeClient(seed_endpoints=[seed_ep], client_node_id="active_client_1")
+        client = ActiveNodeClient(seed_endpoints=[p0.primary_addr], client_node_id="active_client_1")
+        # Exercise DHT queries & storage from Client Mode
+        client.send_checkpoint_activations(
+            activation_payload=b"CLIENT_ISOLATION_PAYLOAD_" * 16,
+            checkpoint_id="chk_client_isolation",
+            k=1,
+            m=1,
+            serializer_name="raw",
+        )
+        restored, _ = client.receive_backup("chk_client_isolation", serializer_name="raw")
+        assert restored == b"CLIENT_ISOLATION_PAYLOAD_" * 16
 
-        # Send direct bogus/non-passive contacts via gRPC RPCs
-        ch = grpc.insecure_channel(seed_ep)
-        stub = dht_pb2_grpc.DHTServiceStub(ch)
-        bad_senders = [
-            dht_pb2.NodeContact(node_id=int_to_hex(hash_key("bad_active")), host="127.0.0.1", port=9999, role="active"),
-            dht_pb2.NodeContact(node_id=int_to_hex(hash_key("bad_port0")), host="127.0.0.1", port=0, role="passive"),
-            dht_pb2.NodeContact(node_id=int_to_hex(hash_key("bad_0000")), host="0.0.0.0", port=7777, role="passive"),
-        ]
-        for sender in bad_senders:
-            stub.Ping(dht_pb2.PingRequest(sender=sender), timeout=2.0)
-            stub.FindNode(dht_pb2.FindNodeRequest(sender=sender, target_id=sender.node_id), timeout=2.0)
-            stub.FindValue(dht_pb2.FindValueRequest(sender=sender, namespace=NS_STORAGE_INDEX, key="k"), timeout=2.0)
-            stub.StoreValue(
-                dht_pb2.StoreValueRequest(sender=sender, namespace=NS_STORAGE_INDEX, key="k", value=b"v", ttl_seconds=60),
-                timeout=2.0,
-            )
-
+        # Even if client tries direct FIND_NODE / PUT_VALUE queries, it must not enter passive K-buckets
+        client.p2p.dht_find_closest_peers(make_dht_target_key("probe"), count=10)
+        valid_passive_ids = {p0.peer_id, p1.peer_id}
         for p in peers:
-            contacts = p.dht.routing_table.all_contacts()
-            for c in contacts:
-                assert c.role == "passive", f"Unexpected non-passive contact: {c}"
-                assert c.port > 0, f"Unexpected port<=0 contact: {c}"
-                assert c.host not in ("", "0.0.0.0", "::"), f"Unroutable host: {c}"
-            assert all(c.port in (9300, 9301) for c in contacts)
+            assert p.p2p is not None
+            rt_peers = p.p2p.dht_routing_table_peers()
+            assert client.p2p.peer_id not in rt_peers
+            assert set(rt_peers).issubset(valid_passive_ids)
     finally:
-        if ch is not None:
-            ch.close()
         if client is not None:
             client.close()
         for p in peers:
@@ -98,161 +98,35 @@ def test_active_client_does_not_pollute_routing_table():
     print("✓ test_active_client_does_not_pollute_routing_table passed")
 
 
-def test_rpc_ping_uses_responder_and_deduplicates_endpoints():
-    temp_dir = Path(tempfile.mkdtemp(prefix="rs_ping_dedup_"))
-    p0 = None
-    probe = None
-    try:
-        p0 = PassivePeerServer(
-            "actual_unique_seed_name",
-            host="127.0.0.1",
-            port=9310,
-            storage_dir=temp_dir / "p0",
-        )
-        p0.start()
-
-        probe = KademliaNode(
-            node_id=hash_key("probe"),
-            host="127.0.0.1",
-            port=0,
-            role="active",
-        )
-        # Guessed ID deliberately differs from hash_key("actual_unique_seed_name")
-        guessed = Contact(
-            node_id=hash_key("127.0.0.1:9310"),
-            host="127.0.0.1",
-            port=9310,
-            role="passive",
-        )
-        assert guessed.node_id != p0.dht.contact.node_id
-        assert probe.rpc_ping(guessed)
-
-        contacts = probe.routing_table.all_contacts()
-        assert len(contacts) == 1
-        assert contacts[0].node_id == p0.dht.contact.node_id
-
-        # Cross-bucket deduplication for same host:port with different node_ids
-        rt = RoutingTable(local_id=hash_key("local"))
-        assert rt.add_contact(Contact(node_id=hash_key("id_alpha"), host="10.0.0.5", port=8000, role="passive"))
-        assert rt.add_contact(Contact(node_id=hash_key("id_beta"), host="10.0.0.5", port=8000, role="passive"))
-        all_c = rt.all_contacts()
-        assert len(all_c) == 1
-        assert all_c[0].node_id == hash_key("id_beta")
-    finally:
-        if probe is not None:
-            probe.close()
-        if p0 is not None:
-            p0.stop()
-        shutil.rmtree(temp_dir, ignore_errors=True)
-    print("✓ test_rpc_ping_uses_responder_and_deduplicates_endpoints passed")
-
-
-def test_find_value_target_and_lookup_node_dead_pruning():
-    temp_dir = Path(tempfile.mkdtemp(prefix="rs_lookup_bugs_"))
-    peers = []
-    client_dht = None
-    ch = None
-    try:
-        # Bug C: Client-mode iterative_store with no reachable peers returns 0
-        client_dht = KademliaNode(node_id=hash_key("lonely_client"), host="127.0.0.1", port=0, role="active")
-        assert client_dht.iterative_store(NS_STORAGE_INDEX, "k1", b"val") == 0
-        assert not client_dht.store_manifest("m1", {"a": 1})
-
-        # Start 4 real passive peers
-        base_port = 9320
-        seed_ep = f"127.0.0.1:{base_port}"
-        for i in range(4):
-            p = PassivePeerServer(
-                f"node_{i}",
-                host="127.0.0.1",
-                port=base_port + i,
-                storage_dir=temp_dir / f"node_{i}",
-            )
-            p.start(seed_endpoints=[seed_ep] if i > 0 else [])
-            peers.append(p)
-        time.sleep(0.3)
-
-        # Bug A1: Direct FindValue orders closer_contacts by hash_key(request.key), not sender.node_id
-        target_key = "special_find_value_key"
-        key_hash = hash_key(target_key)
-        sender_id = key_hash ^ ((1 << 160) - 1)  # Maximally opposite to key_hash!
-        ch = grpc.insecure_channel(seed_ep)
-        stub = dht_pb2_grpc.DHTServiceStub(ch)
-        resp = stub.FindValue(
-            dht_pb2.FindValueRequest(
-                sender=dht_pb2.NodeContact(node_id=int_to_hex(sender_id), host="127.0.0.1", port=0, role="active"),
-                namespace=NS_STORAGE_INDEX,
-                key=target_key,
-            ),
-            timeout=3.0,
-        )
-        assert not resp.found
-        returned_ids = [int(c.node_id, 16) for c in resp.closer_contacts]
-        assert len(returned_ids) >= 2
-        dists = [xor_distance(nid, key_hash) for nid in returned_ids]
-        assert dists == sorted(dists), "FindValue closer_contacts were not sorted by distance to hash(key)"
-
-        # Bug A2: iterative_find_value follows closer_contacts & preserves empty bytes b""
-        # Store empty bytes ONLY on peer 3, and give client_dht ONLY peer 0 as initial contact
-        peers[3].dht.local_store(NS_STORAGE_INDEX, "empty_key", b"", ttl_seconds=600)
-        client_dht.rpc_ping(Contact(node_id=peers[0].dht.contact.node_id, host="127.0.0.1", port=base_port, role="passive"))
-        found_val = client_dht.iterative_find_value(NS_STORAGE_INDEX, "empty_key")
-        assert found_val == b"", f"Expected empty bytes b'', got {found_val!r}"
-
-        # Bug B: lookup_node does not stop prematurely after ALPHA=3 dead closest candidates
-        target_id = hash_key("dead_node_bypass_target")
-        querier = KademliaNode(node_id=hash_key("querier_b"), host="127.0.0.1", port=0, role="active", k=4)
-        # Insert 3 dead contacts with XOR distances 1, 2, 3 from target_id
-        for offset in (1, 2, 3):
-            querier.routing_table.add_contact(
-                Contact(node_id=target_id ^ offset, host="127.0.0.1", port=9390 + offset, role="passive")
-            )
-        # Insert 2 live contacts further away
-        for idx in (0, 1):
-            querier.routing_table.add_contact(peers[idx].dht.contact)
-
-        live_closest = querier.lookup_node(target_id, count=4)
-        live_ports = {c.port for c in live_closest}
-        assert len(live_closest) >= 2
-        assert {base_port, base_port + 1}.issubset(live_ports)
-        assert all(c.port not in (9391, 9392, 9393) for c in live_closest)
-        querier.close()
-    finally:
-        if ch is not None:
-            ch.close()
-        if client_dht is not None:
-            client_dht.close()
-        for p in peers:
-            p.stop()
-        shutil.rmtree(temp_dir, ignore_errors=True)
-    print("✓ test_find_value_target_and_lookup_node_dead_pruning passed")
-
-
-def test_seed_restart_persistence_and_republish():
+def test_seed_restart_persistence_and_republish() -> None:
     temp_dir = Path(tempfile.mkdtemp(prefix="rs_seed_restart_"))
     peers = []
     clients = []
     try:
         k, m = 4, 2
         total_peers = k + m + 1  # Keep k+m peers online even while seed is stopped
-        base_port = 9340
-        seed_ep = f"127.0.0.1:{base_port}"
 
+        seed_addr = ""
         for i in range(total_peers):
             p = PassivePeerServer(
                 f"persist_node_{i}",
                 host="127.0.0.1",
-                port=base_port + i,
+                port=0,
                 storage_dir=temp_dir / f"persist_node_{i}",
                 refresh_interval=0.35,
                 republish_interval=0.45,
             )
-            p.start(seed_endpoints=[seed_ep] if i > 0 else [])
+            p.start(seed_endpoints=[seed_addr] if i > 0 else [])
+            if i == 0:
+                seed_addr = p.primary_addr
             peers.append(p)
 
         time.sleep(0.4)
+        seed_port = peers[0].port
+        orig_seed_pid = peers[0].peer_id
+        seed_dir = temp_dir / "persist_node_0"
 
-        c1 = ActiveNodeClient(seed_endpoints=[seed_ep], client_node_id="c1")
+        c1 = ActiveNodeClient(seed_endpoints=[seed_addr], client_node_id="c1")
         clients.append(c1)
         payload1 = b"CHECKPOINT_BEFORE_SEED_RESTART_" * 100
         c1.send_checkpoint_activations(
@@ -263,14 +137,14 @@ def test_seed_restart_persistence_and_republish():
             serializer_name="raw",
         )
 
-        # Stop the seed node (peer 0)
+        # Stop the seed node (peer 0) and verify persistence files
         peers[0].stop()
-        seed_dir = temp_dir / "persist_node_0"
-        assert (seed_dir / "routing_table.json").is_file()
-        assert (seed_dir / "dht_store.json").is_file()
+        assert (seed_dir / "peer.key").is_file()
+        assert (seed_dir / "values.json").is_file()
+        assert (seed_dir / "known_peers.json").is_file()
 
         # Store a second checkpoint while seed is offline via peer 1
-        c2 = ActiveNodeClient(seed_endpoints=[f"127.0.0.1:{base_port + 1}"], client_node_id="c2")
+        c2 = ActiveNodeClient(seed_endpoints=[peers[1].primary_addr], client_node_id="c2")
         clients.append(c2)
         payload2 = b"CHECKPOINT_WHILE_SEED_DOWN_" * 100
         c2.send_checkpoint_activations(
@@ -281,11 +155,11 @@ def test_seed_restart_persistence_and_republish():
             serializer_name="raw",
         )
 
-        # Restart seed node with empty seed_endpoints — must reload routing table & store
+        # Restart seed node on same port with empty seed_endpoints — reloads peer.key, values & known peers
         restarted_seed = PassivePeerServer(
             "persist_node_0",
             host="127.0.0.1",
-            port=base_port,
+            port=seed_port,
             storage_dir=seed_dir,
             refresh_interval=0.35,
             republish_interval=0.45,
@@ -293,22 +167,24 @@ def test_seed_restart_persistence_and_republish():
         peers[0] = restarted_seed
         restarted_seed.start(seed_endpoints=[])
 
-        assert len(restarted_seed.dht.routing_table.all_contacts()) >= 1
-        assert restarted_seed.dht.local_get(NS_STORAGE_INDEX, "checkpoint:chk_before_restart") is not None
+        assert restarted_seed.peer_id == orig_seed_pid
+        assert restarted_seed.p2p is not None
+        assert len(restarted_seed.p2p.dht_routing_table_peers()) >= 1
+        assert restarted_seed.dht_local_get_manifest("chk_before_restart") is not None
 
         # Fresh client connecting ONLY to restarted seed must restore BOTH checkpoints
-        c3 = ActiveNodeClient(seed_endpoints=[seed_ep], client_node_id="c3")
+        c3 = ActiveNodeClient(seed_endpoints=[restarted_seed.primary_addr], client_node_id="c3")
         clients.append(c3)
         r1, _ = c3.receive_backup("chk_before_restart", serializer_name="raw")
         r2, _ = c3.receive_backup("chk_while_down", serializer_name="raw")
         assert r1 == payload1
         assert r2 == payload2
 
-        # Wait up to ~2.5s for surviving peers to republish chk_while_down to restarted seed
-        deadline = time.time() + 2.5
+        # Wait up to ~3.0s for surviving peers to republish chk_while_down to restarted seed
+        deadline = time.time() + 3.0
         replicated = False
         while time.time() < deadline:
-            if restarted_seed.dht.local_get(NS_STORAGE_INDEX, "checkpoint:chk_while_down") is not None:
+            if restarted_seed.dht_local_get_manifest("chk_while_down") is not None:
                 replicated = True
                 break
             time.sleep(0.15)
@@ -322,30 +198,32 @@ def test_seed_restart_persistence_and_republish():
     print("✓ test_seed_restart_persistence_and_republish passed")
 
 
-def test_passive_raid_offload_local_chunk_and_failover():
+def test_passive_raid_offload_local_chunk_and_failover() -> None:
     temp_dir = Path(tempfile.mkdtemp(prefix="rs_failover_test_"))
     peers = []
     client = None
     try:
         k, m = 4, 2
         total_peers = 7  # 1 extra healthy peer for dispersal failover
-        base_port = 9360
-        seed_ep = f"127.0.0.1:{base_port}"
-
+        seed_addr = ""
         for i in range(total_peers):
             p = PassivePeerServer(
                 f"raid_peer_{i}",
                 host="127.0.0.1",
-                port=base_port + i,
+                port=0,
                 storage_dir=temp_dir / f"raid_peer_{i}",
             )
-            p.start(seed_endpoints=[seed_ep] if i > 0 else [])
+            p.start(seed_endpoints=[seed_addr] if i > 0 else [])
+            if i == 0:
+                seed_addr = p.primary_addr
             peers.append(p)
         time.sleep(0.4)
 
-        client = ActiveNodeClient(seed_endpoints=[seed_ep], client_node_id="active_failover")
+        client = ActiveNodeClient(seed_endpoints=[seed_addr], client_node_id="active_failover")
 
-        # 1. Relay failover: pass dead preferred node -> client falls back to live passive peer
+        # 1. Relay failover: pass dead preferred multiaddr -> client falls back to live passive peer
+        dead_pid = _random_peer_id()
+        dead_addr = f"/ip4/127.0.0.1/tcp/1/p2p/{dead_pid}"
         payload = b"FAILOVER_CHECKPOINT_BYTES_" * 200
         manifest = client.send_checkpoint_activations(
             activation_payload=payload,
@@ -353,15 +231,15 @@ def test_passive_raid_offload_local_chunk_and_failover():
             k=k,
             m=m,
             serializer_name="raw",
-            prefer_passive_node="127.0.0.1:9399",  # dead port
+            prefer_passive_node=dead_addr,
         )
-        coord_ep = manifest["coordinator_endpoint"]
-        assert coord_ep != "127.0.0.1:9399"
-        assert manifest["chunks"][0]["endpoint"] == coord_ep
-        assert len({c["endpoint"] for c in manifest["chunks"]}) == k + m
+        coord_pid = manifest["coordinator_peer_id"]
+        assert coord_pid != dead_pid
+        assert manifest["chunks"][0]["peer_id"] == coord_pid
+        assert len({c["peer_id"] for c in manifest["chunks"]}) == k + m
 
-        coord_idx = int(coord_ep.rsplit(":", 1)[1]) - base_port
-        assert peers[coord_idx].storage.has_chunk("chk_relay_failover_chunk_0")[0]
+        coord_peer = next(p for p in peers if p.peer_id == coord_pid)
+        assert coord_peer.storage.has_chunk("chk_relay_failover_chunk_0")[0]
 
         # 2. Load balancing across relays on repeated checkpoints
         coordinators = set()
@@ -373,23 +251,23 @@ def test_passive_raid_offload_local_chunk_and_failover():
                 m=m,
                 serializer_name="raw",
             )
-            coordinators.add(mf["coordinator_endpoint"])
+            coordinators.add(mf["coordinator_peer_id"])
         assert len(coordinators) >= 2, f"Expected random relay distribution, got only {coordinators}"
 
         # 3. Dispersal failover inside passive coordinator:
         # Simulate disk failure on the closest remote peer while it remains DHT-reachable.
         chk_failover_id = "chk_dispersal_failover"
-        chk_target_hash = hash_key(chk_failover_id)
+        chk_hash = _sha256_int(chk_failover_id)
         failing_peer = min(
             peers[1:],
-            key=lambda p: xor_distance(p.dht.contact.node_id, chk_target_hash),
+            key=lambda p: _sha256_int(p.peer_id) ^ chk_hash,
         )
         orig_write_chunk = failing_peer.storage.write_chunk
 
         def failing_write_chunk(chunk_id: str, data: bytes) -> int:
             raise OSError("simulated disk full")
 
-        failing_peer.storage.write_chunk = failing_write_chunk
+        failing_peer.storage.write_chunk = failing_write_chunk  # type: ignore[method-assign]
         try:
             mf_failover = client.send_checkpoint_activations(
                 activation_payload=payload,
@@ -397,13 +275,13 @@ def test_passive_raid_offload_local_chunk_and_failover():
                 k=k,
                 m=m,
                 serializer_name="raw",
-                prefer_passive_node=seed_ep,
+                prefer_passive_node=peers[0].primary_addr,
             )
-            used_eps = {c["endpoint"] for c in mf_failover["chunks"]}
-            assert len(used_eps) == k + m
-            assert failing_peer.dht.contact.endpoint not in used_eps
+            used_pids = {c["peer_id"] for c in mf_failover["chunks"]}
+            assert len(used_pids) == k + m
+            assert failing_peer.peer_id not in used_pids
         finally:
-            failing_peer.storage.write_chunk = orig_write_chunk
+            failing_peer.storage.write_chunk = orig_write_chunk  # type: ignore[method-assign]
 
         restored, _ = client.receive_backup(chk_failover_id, serializer_name="raw")
         assert restored == payload
@@ -416,7 +294,7 @@ def test_passive_raid_offload_local_chunk_and_failover():
     print("✓ test_passive_raid_offload_local_chunk_and_failover passed")
 
 
-def test_large_payload_exceeding_4mb_and_fast_early_restore():
+def test_large_payload_exceeding_4mb_and_fast_early_restore() -> None:
     temp_dir = Path(tempfile.mkdtemp(prefix="rs_large_fast_"))
     peers = []
     client = None
@@ -425,26 +303,27 @@ def test_large_payload_exceeding_4mb_and_fast_early_restore():
     accepted_conns = []
     try:
         k, m = 4, 2
-        base_port = 9380
-        seed_ep = f"127.0.0.1:{base_port}"
+        seed_addr = ""
         for i in range(k + m):
             p = PassivePeerServer(
                 f"large_node_{i}",
                 host="127.0.0.1",
-                port=base_port + i,
+                port=0,
                 storage_dir=temp_dir / f"large_node_{i}",
             )
-            p.start(seed_endpoints=[seed_ep] if i > 0 else [])
+            p.start(seed_endpoints=[seed_addr] if i > 0 else [])
+            if i == 0:
+                seed_addr = p.primary_addr
             peers.append(p)
         time.sleep(0.4)
 
-        client = ActiveNodeClient(seed_endpoints=[seed_ep], client_node_id="active_large")
+        client = ActiveNodeClient(seed_endpoints=[seed_addr], client_node_id="active_large")
 
-        # Bug D: 5 MiB payload exceeds default 4 MiB gRPC message limit
+        # 5 MiB payload exceeds legacy 4 MiB gRPC message limit
         big_payload = (b"LARGE_TENSOR_SLICE_0123456789ABCDEF" * ((5 * 1024 * 1024) // 35 + 1))[
             : 5 * 1024 * 1024
         ]
-        manifest = client.send_checkpoint_activations(
+        client.send_checkpoint_activations(
             activation_payload=big_payload,
             checkpoint_id="chk_5mb",
             k=k,
@@ -454,13 +333,13 @@ def test_large_payload_exceeding_4mb_and_fast_early_restore():
         restored_big, _ = client.receive_backup("chk_5mb", serializer_name="raw")
         assert hashlib.sha256(restored_big).digest() == hashlib.sha256(big_payload).digest()
 
-        # Bug E: Early termination must not wait for stalled endpoints (10s timeout)
+        # Early termination must not wait for stalled peers (dial_timeout)
         stall_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         stall_sock.bind(("127.0.0.1", 0))
         stall_sock.listen(8)
         stall_port = stall_sock.getsockname()[1]
 
-        def _accept_and_stall():
+        def _accept_and_stall() -> None:
             stall_sock.settimeout(0.2)
             while not stall_stop.is_set():
                 try:
@@ -474,7 +353,6 @@ def test_large_payload_exceeding_4mb_and_fast_early_restore():
         t = threading.Thread(target=_accept_and_stall, daemon=True)
         t.start()
 
-        # Store a manifest with chunks 0 & 1 pointing to stalled TCP socket, chunks 2..5 live
         small_payload = b"FAST_EARLY_RESTORE_DATA_" * 50
         fast_mf = client.send_checkpoint_activations(
             activation_payload=small_payload,
@@ -485,17 +363,27 @@ def test_large_payload_exceeding_4mb_and_fast_early_restore():
         )
         stalled_mf = dict(fast_mf)
         stalled_mf["checkpoint_id"] = "chk_fast_stalled"
+        stalled_mf["updated_at"] = time.time()
         stalled_chunks = [dict(c) for c in fast_mf["chunks"]]
-        stalled_chunks[0]["endpoint"] = f"127.0.0.1:{stall_port}"
-        stalled_chunks[1]["endpoint"] = f"127.0.0.1:{stall_port}"
+        for stalled_idx in (0, 1):
+            fake_pid = _random_peer_id()
+            fake_addr = f"/ip4/127.0.0.1/tcp/{stall_port}/p2p/{fake_pid}"
+            stalled_chunks[stalled_idx]["peer_id"] = fake_pid
+            stalled_chunks[stalled_idx]["addrs"] = [fake_addr]
+            stalled_chunks[stalled_idx]["endpoint"] = fake_addr
         stalled_mf["chunks"] = stalled_chunks
-        peers[0].dht.store_manifest("chk_fast_stalled", stalled_mf)
+
+        assert peers[0].p2p is not None
+        peers[0].p2p.dht_put_value(
+            f"/{NS_STORAGE_INDEX}/chk_fast_stalled",
+            json.dumps(stalled_mf).encode("utf-8"),
+        )
 
         t0 = time.monotonic()
         restored_fast, _ = client.receive_backup("chk_fast_stalled", serializer_name="raw")
         elapsed = time.monotonic() - t0
         assert restored_fast == small_payload
-        assert elapsed < 2.5, f"receive_backup hung on stalled peers: {elapsed:.2f}s"
+        assert elapsed < 3.0, f"receive_backup hung on stalled peers: {elapsed:.2f}s"
     finally:
         stall_stop.set()
         if client is not None:
@@ -513,12 +401,98 @@ def test_large_payload_exceeding_4mb_and_fast_early_restore():
     print("✓ test_large_payload_exceeding_4mb_and_fast_early_restore passed")
 
 
+def test_relayed_passive_peer_store_and_restore() -> None:
+    temp_dir = Path(tempfile.mkdtemp(prefix="rs_relay_passive_"))
+    relay = None
+    peers = []
+    client = None
+    restorer = None
+    try:
+        k, m = 4, 2
+        relay = P2PRelayServer(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            relay_limits=default_relay_limits(),
+            enable_dht=False,
+        )
+        relay.start()
+
+        seed_addr = ""
+        for i in range(5):
+            p = PassivePeerServer(
+                f"direct_peer_{i}",
+                host="127.0.0.1",
+                port=0,
+                storage_dir=temp_dir / f"direct_peer_{i}",
+            )
+            p.start(seed_endpoints=[seed_addr] if i > 0 else [])
+            if i == 0:
+                seed_addr = p.primary_addr
+            peers.append(p)
+
+        # Peer 5 reserves on Circuit Relay v2 and connects via relay
+        relayed_peer = PassivePeerServer(
+            "relayed_peer_5",
+            host="127.0.0.1",
+            port=0,
+            storage_dir=temp_dir / "relayed_peer_5",
+            relay_addrs=[relay.primary_addr],
+            enable_dcutr=False,
+        )
+        relayed_peer.start(seed_endpoints=[])
+        peers.append(relayed_peer)
+        assert relayed_peer.relayed_addrs, "Relayed passive peer failed Circuit Relay reservation"
+        assert peers[0].p2p is not None
+        peers[0].p2p.connect_peer(relayed_peer.relayed_addrs[0], add_to_dht=True)
+        time.sleep(0.4)
+
+        client = ActiveNodeClient(
+            seed_endpoints=[seed_addr],
+            relay_addrs=[relay.primary_addr],
+            client_node_id="relay_client",
+            enable_dcutr=False,
+        )
+        payload = b"RELAYED_PASSIVE_TENSOR_DATA_" * 2048
+        manifest = client.send_checkpoint_activations(
+            activation_payload=payload,
+            checkpoint_id="chk_relayed_raid",
+            k=k,
+            m=m,
+            serializer_name="raw",
+        )
+        assert len({c["peer_id"] for c in manifest["chunks"]}) == k + m
+
+        # Kill 2 direct peers so the relayed peer MUST serve one of the surviving k=4 shards
+        peers[0].stop()
+        peers[1].stop()
+        time.sleep(0.2)
+
+        restorer = ActiveNodeClient(
+            seed_endpoints=[peers[2].primary_addr],
+            relay_addrs=[relay.primary_addr],
+            client_node_id="relay_restorer",
+            enable_dcutr=False,
+        )
+        restored, _ = restorer.receive_backup("chk_relayed_raid", serializer_name="raw")
+        assert restored == payload
+    finally:
+        if client is not None:
+            client.close()
+        if restorer is not None:
+            restorer.close()
+        for p in peers:
+            p.stop()
+        if relay is not None:
+            relay.stop()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    print("✓ test_relayed_passive_peer_store_and_restore passed")
+
+
 if __name__ == "__main__":
     test_atomic_disk_storage()
     test_active_client_does_not_pollute_routing_table()
-    test_rpc_ping_uses_responder_and_deduplicates_endpoints()
-    test_find_value_target_and_lookup_node_dead_pruning()
     test_seed_restart_persistence_and_republish()
     test_passive_raid_offload_local_chunk_and_failover()
     test_large_payload_exceeding_4mb_and_fast_early_restore()
-    print("\nAll DHT, bugfix, and passive-RAID tests passed!")
+    test_relayed_passive_peer_store_and_restore()
+    print("\nAll py-libp2p KadDHT, NAT Relay, and passive-RAID tests passed!")

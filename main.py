@@ -1,17 +1,19 @@
-"""Reed-Solomon Erasure Coding & Decentralized P2P System CLI.
+"""Reed-Solomon Erasure Coding & Decentralized P2P System CLI (py-libp2p + TLS 1.3).
 
 Supports:
-1. p2p-demo: Automated simulation of decentralized Kademlia DHT, gRPC passive nodes,
+1. p2p-demo: Automated simulation of decentralized KadDHT, py-libp2p passive nodes,
              checkpoint activation sharding, and node dropouts.
-2. seed: Runs a Kademlia DHT bootstrap seed node.
-3. peer: Runs a Passive Volunteer Peer Daemon (gRPC storage + DHT node).
-4. store-activation: Uploads an activation/file to a passive relay for RAID encoding & storage.
-5. restore-activation: Retrieves and recovers activation using any k surviving chunks.
+2. relay: Runs a public py-libp2p Circuit Relay v2 + Bootstrap node.
+3. seed: Runs a Passive Volunteer Peer & KadDHT bootstrap seed node.
+4. peer: Runs a Passive Volunteer Peer Daemon (py-libp2p storage + KadDHT node).
+5. store-activation: Uploads an activation/file to a passive relay for RAID encoding & storage.
+6. restore-activation: Retrieves and recovers activation using any k surviving chunks.
 """
 
 import argparse
-import sys
 from pathlib import Path
+import sys
+import time
 
 # Add src to Python path
 src_dir = Path(__file__).resolve().parent / "src"
@@ -21,63 +23,82 @@ if str(src_dir) not in sys.path:
 from rs_p2p import (
     DEFAULT_K,
     DEFAULT_M,
-    PassivePeerServer,
+    DEFAULT_P2P_PORT,
+    DEFAULT_RELAY_PORT,
     ActiveNodeClient,
+    PassivePeerServer,
 )
 
 
 def run_p2p_demo(k: int = DEFAULT_K, m: int = DEFAULT_M):
-    """Automated demonstration of the fully decentralized P2P gRPC architecture."""
+    """Automated demonstration of the fully decentralized py-libp2p architecture."""
     from tests.test_p2p_pipeline import run_integration_test
     run_integration_test()
 
 
+def _print_peer_endpoints(label: str, server: PassivePeerServer) -> None:
+    print(f"{label} [{server.node_id_str}] running (PeerID: {server.peer_id})")
+    for addr in server.listen_addrs:
+        print(f"  listen:  {addr}")
+    for addr in server.relayed_addrs:
+        print(f"  relayed: {addr}")
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Reed-Solomon Erasure-Coded P2P Storage & DHT System"
+        description="Reed-Solomon Erasure-Coded P2P Storage & KadDHT System (py-libp2p)"
     )
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
     # 1. p2p-demo
-    subparsers.add_parser("p2p-demo", help="Run automated P2P gRPC + DHT recovery simulation")
+    subparsers.add_parser("p2p-demo", help="Run automated py-libp2p + KadDHT recovery simulation")
 
     # 2. seed node
-    seed_p = subparsers.add_parser("seed", help="Start a Kademlia DHT bootstrap seed node")
+    seed_p = subparsers.add_parser("seed", help="Start a KadDHT bootstrap seed + passive node")
     seed_p.add_argument("--node-id", default="seed_bootstrap", help="Unique node identifier")
-    seed_p.add_argument("--port", type=int, default=7000, help="Port to bind seed gRPC server")
+    seed_p.add_argument("--port", type=int, default=DEFAULT_P2P_PORT, help="TCP port to listen on")
     seed_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
-    seed_p.add_argument("--advertise-host", default=None, help="Reachable LAN/WAN host advertised in DHT")
-    seed_p.add_argument("--dir", default=None, help="Directory to store chunks & DHT state")
+    seed_p.add_argument("--advertise-host", default=None, help="Reachable LAN/WAN host advertised in multiaddrs")
+    seed_p.add_argument("--seeds", nargs="*", default=[], help="Optional peer multiaddrs to interconnect seeds")
+    seed_p.add_argument("--relays", nargs="*", default=[], help="Optional Circuit Relay v2 multiaddrs")
+    seed_p.add_argument("--psk", default=None, help="Optional private network PSK")
+    seed_p.add_argument("--dir", default=None, help="Directory to store chunks, peer.key & DHT state")
 
     # 3. passive peer daemon
     peer_p = subparsers.add_parser("peer", help="Run a passive volunteer storage daemon")
     peer_p.add_argument("--node-id", required=True, help="Unique node identifier")
-    peer_p.add_argument("--port", type=int, default=7001, help="Port to listen on")
+    peer_p.add_argument("--port", type=int, default=DEFAULT_P2P_PORT, help="TCP port to listen on")
     peer_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
-    peer_p.add_argument("--advertise-host", default=None, help="Reachable LAN/WAN host advertised in DHT")
-    peer_p.add_argument("--seeds", nargs="*", default=["127.0.0.1:7000"], help="Bootstrap seed endpoints")
-    peer_p.add_argument("--dir", default=None, help="Directory to store chunks & DHT state")
+    peer_p.add_argument("--advertise-host", default=None, help="Reachable LAN/WAN host advertised in multiaddrs")
+    peer_p.add_argument("--seeds", nargs="*", default=[], help="Bootstrap peer multiaddrs")
+    peer_p.add_argument("--relays", nargs="*", default=[], help="Circuit Relay v2 multiaddrs")
+    peer_p.add_argument("--psk", default=None, help="Optional private network PSK")
+    peer_p.add_argument("--dir", default=None, help="Directory to store chunks, peer.key & DHT state")
 
     # 4. store activation
-    store_p = subparsers.add_parser("store-activation", help="Store checkpoint activation via P2P")
+    store_p = subparsers.add_parser("store-activation", help="Store checkpoint activation via py-libp2p")
     store_p.add_argument("path", help="Path to input activation file")
     store_p.add_argument("--checkpoint-id", default=None, help="Optional checkpoint ID")
-    store_p.add_argument("--seeds", nargs="*", default=["127.0.0.1:7000"], help="DHT seed endpoints")
+    store_p.add_argument("--seeds", nargs="*", default=[], help="Bootstrap passive peer multiaddrs")
+    store_p.add_argument("--relays", nargs="*", default=[], help="Optional Circuit Relay v2 multiaddrs")
+    store_p.add_argument("--psk", default=None, help="Optional private network PSK")
     store_p.add_argument("-k", type=int, default=DEFAULT_K, help="Data chunks (k)")
     store_p.add_argument("-m", type=int, default=DEFAULT_M, help="Parity chunks (m)")
     store_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
 
     # 5. restore activation
-    restore_p = subparsers.add_parser("restore-activation", help="Restore checkpoint activation via P2P")
+    restore_p = subparsers.add_parser("restore-activation", help="Restore checkpoint activation via py-libp2p")
     restore_p.add_argument("checkpoint_id", help="Checkpoint ID to restore")
-    restore_p.add_argument("--seeds", nargs="*", default=["127.0.0.1:7000"], help="DHT seed endpoints")
+    restore_p.add_argument("--seeds", nargs="*", default=[], help="Bootstrap passive peer multiaddrs")
+    restore_p.add_argument("--relays", nargs="*", default=[], help="Optional Circuit Relay v2 multiaddrs")
+    restore_p.add_argument("--psk", default=None, help="Optional private network PSK")
     restore_p.add_argument("--out", required=True, help="Path to write restored data")
     restore_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
 
     # 6. public Circuit Relay v2 + Bootstrap daemon
     relay_p = subparsers.add_parser("relay", help="Run a py-libp2p Circuit Relay v2 + Bootstrap node")
     relay_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
-    relay_p.add_argument("--port", type=int, default=4001, help="TCP port to listen on")
+    relay_p.add_argument("--port", type=int, default=DEFAULT_RELAY_PORT, help="TCP port to listen on")
     relay_p.add_argument("--advertise-host", default=None, help="Public IP/hostname advertised in multiaddrs")
     relay_p.add_argument("--dir", default=None, help="Directory to store persistent peer.key")
     relay_p.add_argument("--max-reservations", type=int, default=128, help="Max concurrent relay reservations")
@@ -101,9 +122,11 @@ def main():
             port=args.port,
             storage_dir=args.dir,
             advertise_host=args.advertise_host,
+            relay_addrs=args.relays,
+            psk=args.psk,
         )
-        print(f"Starting DHT Bootstrap Seed Node [{args.node_id}] on {args.host}:{args.port}...")
-        server.start()
+        server.start(seed_endpoints=args.seeds, relay_addrs=args.relays)
+        _print_peer_endpoints("KadDHT Bootstrap Seed", server)
         try:
             server.wait_for_termination()
         except KeyboardInterrupt:
@@ -115,9 +138,11 @@ def main():
             port=args.port,
             storage_dir=args.dir,
             advertise_host=args.advertise_host,
+            relay_addrs=args.relays,
+            psk=args.psk,
         )
-        print(f"Starting Volunteer Peer [{args.node_id}] on {args.host}:{args.port}...")
-        server.start(seed_endpoints=args.seeds)
+        server.start(seed_endpoints=args.seeds, relay_addrs=args.relays)
+        _print_peer_endpoints("Volunteer Peer", server)
         try:
             server.wait_for_termination()
         except KeyboardInterrupt:
@@ -127,35 +152,55 @@ def main():
         if not file_path.exists():
             print(f"Error: file not found: {file_path}")
             sys.exit(1)
+        if not args.seeds:
+            print("Error: --seeds is required (pass one or more passive peer multiaddrs)")
+            sys.exit(1)
         data = file_path.read_bytes()
-        client = ActiveNodeClient(seed_endpoints=args.seeds)
-        manifest = client.send_checkpoint_activations(
-            activation_payload=data,
-            checkpoint_id=args.checkpoint_id,
-            k=args.k,
-            m=args.m,
-            serializer_name=args.serializer,
-            metadata={"filename": file_path.name, "size": len(data)},
+        client = ActiveNodeClient(
+            seed_endpoints=args.seeds,
+            relay_addrs=args.relays,
+            psk=args.psk,
         )
-        print(f"✓ Checkpoint stored successfully! ID: {manifest['checkpoint_id']}")
-        print(f"  Coordinator relay: {manifest.get('coordinator_endpoint')}")
-        for chk in manifest.get("chunks", []):
-            print(f"  - Chunk #{chk['chunk_index']} ({chk['chunk_type']}) -> {chk['endpoint']}")
-        client.close()
+        try:
+            manifest = client.send_checkpoint_activations(
+                activation_payload=data,
+                checkpoint_id=args.checkpoint_id,
+                k=args.k,
+                m=args.m,
+                serializer_name=args.serializer,
+                metadata={"filename": file_path.name, "size": len(data)},
+            )
+            print(f"✓ Checkpoint stored successfully! ID: {manifest['checkpoint_id']}")
+            print(f"  Coordinator relay: {manifest.get('coordinator_endpoint')}")
+            for chk in manifest.get("chunks", []):
+                print(
+                    f"  - Chunk #{chk['chunk_index']} ({chk['chunk_type']}) -> "
+                    f"{chk.get('peer_id', chk.get('endpoint'))}"
+                )
+        finally:
+            client.close()
     elif args.command == "restore-activation":
-        client = ActiveNodeClient(seed_endpoints=args.seeds)
-        payload, meta = client.receive_backup(
-            checkpoint_id=args.checkpoint_id,
-            serializer_name=args.serializer,
+        if not args.seeds:
+            print("Error: --seeds is required (pass one or more passive peer multiaddrs)")
+            sys.exit(1)
+        client = ActiveNodeClient(
+            seed_endpoints=args.seeds,
+            relay_addrs=args.relays,
+            psk=args.psk,
         )
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(payload)
-        print(f"✓ Checkpoint restored to: {out_path}")
-        print(f"  Metadata: {meta}")
-        client.close()
+        try:
+            payload, meta = client.receive_backup(
+                checkpoint_id=args.checkpoint_id,
+                serializer_name=args.serializer,
+            )
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(payload)
+            print(f"✓ Checkpoint restored to: {out_path}")
+            print(f"  Metadata: {meta}")
+        finally:
+            client.close()
     elif args.command == "relay":
-        import time
         from libp2p.relay.circuit_v2.resources import RelayLimits
         from rs_p2p.config import (
             DEFAULT_RELAY_MAX_DURATION_SEC,

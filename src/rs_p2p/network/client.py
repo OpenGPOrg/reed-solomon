@@ -1,29 +1,43 @@
-"""Active Node P2P Client SDK (Kademlia Client Mode).
+"""Active Node P2P Client SDK (KadDHT Client Mode over py-libp2p)."""
 
-Handles:
-1. send_checkpoint_activations(): Client-side activation serialization & upload
-   to a random passive peer, which performs Reed-Solomon sharding and RAID storage.
-2. receive_backup(): Direct parallel gRPC chunk retrieval (fast-path any k chunks)
-   & client-side RS reconstruction for maximum aggregate read bandwidth.
-"""
+from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
 import hashlib
 import json
 import logging
-import threading
+import random
+import secrets
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import uuid
-import grpc
 
-from ..config import DEFAULT_K, DEFAULT_M, GRPC_CHANNEL_OPTIONS
+import multiaddr
+
+from ..config import (
+    DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
+    DEFAULT_K,
+    DEFAULT_M,
+    NS_STORAGE_INDEX,
+    P2P_STORAGE_PROTOCOL,
+)
 from ..core.codec import RSCodec
 from ..core.serializer import get_serializer
-from ..dht.kademlia import KademliaNode
-from ..dht.node import Contact, hash_key
-from ..proto import storage_pb2, storage_pb2_grpc
+from ..p2p import P2PNode, P2PNodeConfig, make_dht_target_key
+from ..proto import storage_pb2
 
 logger = logging.getLogger("ActiveNodeClient")
+
+
+def _extract_peer_id(addr_or_id: str) -> Optional[str]:
+    text = (addr_or_id or "").strip()
+    if not text:
+        return None
+    if text.startswith("/"):
+        try:
+            pid = multiaddr.Multiaddr(text).get_peer_id()
+            return str(pid) if pid else None
+        except Exception:
+            return None
+    return text
 
 
 class ActiveNodeClient:
@@ -33,91 +47,92 @@ class ActiveNodeClient:
         self,
         seed_endpoints: List[str],
         client_node_id: Optional[str] = None,
-    ):
+        relay_addrs: Optional[Sequence[str]] = None,
+        psk: Optional[str] = None,
+        max_peers_per_subnet: int = DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
+        enable_dcutr: bool = True,
+    ) -> None:
         self.client_node_id_str = client_node_id or f"active_{uuid.uuid4().hex[:8]}"
-        self.node_id_int = hash_key(self.client_node_id_str)
         self.seed_endpoints = [ep.strip() for ep in seed_endpoints if ep and ep.strip()]
+        self.relay_addrs = [r.strip() for r in (relay_addrs or []) if r and r.strip()]
 
-        # Client-Mode DHT handle (port=0, never enters passive routing tables)
-        self.dht = KademliaNode(
-            node_id=self.node_id_int,
-            host="127.0.0.1",
-            port=0,
-            role="active",
-            state_dir=None,
-        )
-
-        self._storage_channels: Dict[str, grpc.Channel] = {}
-        self._channels_lock = threading.RLock()
-        self._bootstrap()
-
-    def _bootstrap(self) -> None:
-        seeds: List[Contact] = []
-        for ep in self.seed_endpoints:
-            if ":" not in ep:
-                continue
-            shost, sport_str = ep.rsplit(":", 1)
-            shost = shost.strip()
-            try:
-                sport = int(sport_str)
-            except ValueError:
-                continue
-            if sport <= 0 or not shost:
-                continue
-            seeds.append(
-                Contact(
-                    node_id=hash_key(f"{shost}:{sport}"),
-                    host=shost,
-                    port=sport,
-                    role="passive",
-                )
+        self.p2p = P2PNode(
+            P2PNodeConfig(
+                role="active",
+                listen_host="127.0.0.1",
+                listen_port=-1,  # Strict Client Mode: zero inbound listening ports
+                bootstrap_addrs=self.seed_endpoints,
+                relay_addrs=self.relay_addrs,
+                psk=psk,
+                enable_dht=True,
+                dht_max_peers_per_subnet=max_peers_per_subnet,
+                enable_relay_hop=False,
+                enable_relay_client=True,
+                enable_dcutr=enable_dcutr,
+                enable_autonat=False,
+                enable_rpc_server=False,
             )
-
-        if seeds:
-            self.dht.bootstrap(seeds)
-
-    def _get_storage_stub(self, endpoint: str) -> storage_pb2_grpc.StorageServiceStub:
-        with self._channels_lock:
-            if endpoint not in self._storage_channels:
-                channel = grpc.insecure_channel(endpoint, options=GRPC_CHANNEL_OPTIONS)
-                self._storage_channels[endpoint] = channel
-            return storage_pb2_grpc.StorageServiceStub(self._storage_channels[endpoint])
+        )
+        self.p2p.start()
 
     def close(self) -> None:
-        self.dht.close()
-        with self._channels_lock:
-            for ch in self._storage_channels.values():
-                try:
-                    ch.close()
-                except Exception:
-                    pass
-            self._storage_channels.clear()
+        self.p2p.stop()
 
     def _select_relay_candidates(
-        self, prefer_passive_node: Optional[str] = None
-    ) -> List[str]:
-        """Returns deduplicated passive relay endpoints starting with optional preference."""
-        candidates: List[str] = []
-        seen = set()
+        self,
+        prefer_passive_node: Optional[str] = None,
+        force_dht_discovery: bool = False,
+    ) -> List[Tuple[str, List[str]]]:
+        """Return deduplicated passive storage candidates starting with optional preference."""
+        candidates: List[Tuple[str, List[str]]] = []
+        seen_pids = set()
+
+        seed_addrs_by_pid: Dict[str, List[str]] = {}
+        for ep in self.seed_endpoints:
+            pid = _extract_peer_id(ep)
+            if pid and ep.startswith("/"):
+                seed_addrs_by_pid.setdefault(pid, []).append(ep)
+
+        known_map = dict(self.p2p.known_storage_peer_addrs(protocol=P2P_STORAGE_PROTOCOL))
 
         if prefer_passive_node and prefer_passive_node.strip():
-            ep = prefer_passive_node.strip()
-            candidates.append(ep)
-            seen.add(ep)
+            pref = prefer_passive_node.strip()
+            pref_pid = _extract_peer_id(pref)
+            if pref_pid:
+                if pref.startswith("/"):
+                    pref_addrs = [pref]
+                else:
+                    pref_addrs = list(
+                        known_map.get(pref_pid) or self.p2p.get_peer_addrs(pref_pid)
+                    )
+                candidates.append((pref_pid, pref_addrs))
+                seen_pids.add(pref_pid)
 
-        for contact in self.dht.discover_random_passive_peers():
-            if contact.endpoint not in seen:
-                candidates.append(contact.endpoint)
-                seen.add(contact.endpoint)
+        discovered: List[str] = []
+        if force_dht_discovery or len(known_map) < 2:
+            random_key = make_dht_target_key(secrets.token_bytes(32))
+            try:
+                discovered = self.p2p.dht_find_closest_peers(random_key, count=20, timeout=10.0)
+            except Exception:
+                discovered = []
 
-        for ep in self.seed_endpoints:
-            if ep not in seen:
-                candidates.append(ep)
-                seen.add(ep)
+        pool_entries: List[Tuple[str, List[str]]] = []
+        for pid in discovered + list(known_map) + list(seed_addrs_by_pid):
+            if not pid or pid in seen_pids:
+                continue
+            if pid in known_map:
+                peer_addrs = list(known_map[pid])
+            else:
+                if not self.p2p.is_storage_peer(pid, protocol=P2P_STORAGE_PROTOCOL):
+                    continue
+                peer_addrs = self.p2p.get_peer_addrs(pid)
+            seen_pids.add(pid)
+            merged_addrs = list(dict.fromkeys(peer_addrs + seed_addrs_by_pid.get(pid, [])))
+            pool_entries.append((pid, merged_addrs))
 
+        random.shuffle(pool_entries)
+        candidates.extend(pool_entries)
         return candidates
-
-    # --- Storage Index & Passive RAID Offload ---
 
     def send_checkpoint_activations(
         self,
@@ -129,7 +144,7 @@ class ActiveNodeClient:
         metadata: Optional[Dict[str, Any]] = None,
         prefer_passive_node: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Serializes activation locally and offloads RS encoding + RAID dispersal to a passive node."""
+        """Serialize activation locally and offload RS encoding + RAID dispersal to a passive peer."""
         if k < 1 or m < 1 or k + m > 256:
             raise ValueError(f"Invalid RS parameters k={k}, m={m}")
 
@@ -137,10 +152,6 @@ class ActiveNodeClient:
         serializer = get_serializer(serializer_name)
         serialized_bytes = serializer.serialize(activation_payload, metadata=metadata)
         metadata_json = json.dumps(metadata or {})
-
-        candidates = self._select_relay_candidates(prefer_passive_node=prefer_passive_node)
-        if not candidates:
-            raise RuntimeError("No passive relay endpoints available in DHT or seed list")
 
         req = storage_pb2.StoreCheckpointRequest(
             checkpoint_id=chk_id,
@@ -150,31 +161,66 @@ class ActiveNodeClient:
             serializer_name=serializer_name,
             metadata_json=metadata_json,
         )
+        req_bytes = req.SerializeToString()
 
+        tried_pids: set[str] = set()
         last_error = "no attempts executed"
-        for endpoint in candidates:
-            try:
-                stub = self._get_storage_stub(endpoint)
-                resp = stub.StoreCheckpoint(req, timeout=30.0)
-                if resp.success:
-                    manifest = json.loads(resp.manifest_json)
-                    logger.info(
-                        f"Checkpoint [{chk_id}] offloaded to passive coordinator {endpoint} "
-                        f"({len(manifest.get('chunks', []))} chunks stored)."
+        for force_discovery in (False, True):
+            if force_discovery:
+                candidates = [
+                    cand
+                    for cand in self._select_relay_candidates(
+                        prefer_passive_node=None,
+                        force_dht_discovery=True,
                     )
-                    return manifest
-                last_error = resp.error_message or "StoreCheckpoint returned success=False"
-                logger.warning(
-                    f"Passive relay {endpoint} failed storing [{chk_id}]: {last_error}"
-                )
-            except Exception as e:
-                last_error = str(e)
-                logger.warning(
-                    f"Passive relay {endpoint} unreachable for [{chk_id}]: {e}"
+                    if cand[0] not in tried_pids
+                ]
+            else:
+                candidates = self._select_relay_candidates(
+                    prefer_passive_node=prefer_passive_node,
+                    force_dht_discovery=False,
                 )
 
+            for peer_id, addrs in candidates:
+                tried_pids.add(peer_id)
+                try:
+                    raw_resp = self.p2p.rpc_call(
+                        peer_id,
+                        "StoreCheckpoint",
+                        req_bytes,
+                        target_addrs=addrs,
+                        timeout=30.0,
+                    )
+                    resp = storage_pb2.StoreCheckpointResponse.FromString(raw_resp)
+                    if resp.success:
+                        manifest = json.loads(resp.manifest_json)
+                        logger.info(
+                            "Checkpoint [%s] offloaded to passive coordinator %s (%d chunks stored).",
+                            chk_id,
+                            peer_id,
+                            len(manifest.get("chunks", [])),
+                        )
+                        return manifest
+                    last_error = resp.error_message or "StoreCheckpoint returned success=False"
+                    logger.warning(
+                        "Passive relay %s failed storing [%s]: %s",
+                        peer_id,
+                        chk_id,
+                        last_error,
+                    )
+                except Exception as exc:
+                    last_error = str(exc)
+                    logger.warning(
+                        "Passive relay %s unreachable for [%s]: %s",
+                        peer_id,
+                        chk_id,
+                        exc,
+                    )
+
+        if not tried_pids:
+            raise RuntimeError("No passive relay peers available in DHT or seed list")
         raise RuntimeError(
-            f"Failed storing checkpoint [{chk_id}] via passive relays ({len(candidates)} tried): {last_error}"
+            f"Failed storing checkpoint [{chk_id}] via passive relays ({len(tried_pids)} tried): {last_error}"
         )
 
     def receive_backup(
@@ -182,69 +228,77 @@ class ActiveNodeClient:
         checkpoint_id: str,
         serializer_name: Optional[str] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
-        """Recovers checkpoint activation directly from any k surviving passive peers."""
-        manifest = self.dht.get_manifest(checkpoint_id)
-        if not manifest:
+        """Recover checkpoint activation directly from any k surviving passive peers."""
+        dht_key = f"/{NS_STORAGE_INDEX}/{checkpoint_id}"
+        raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+        if not raw_manifest:
             raise FileNotFoundError(
                 f"Checkpoint manifest not found in DHT storage_index for id: {checkpoint_id}"
             )
 
-        k = manifest["k"]
-        m = manifest["m"]
-        original_length = manifest["original_length"]
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+        k = int(manifest["k"])
+        m = int(manifest["m"])
+        original_length = int(manifest["original_length"])
         serializer_to_use = serializer_name or manifest.get("serializer", "raw")
-        chunks_info = manifest["chunks"]
+        chunks_info: List[Dict[str, Any]] = manifest["chunks"]
 
-        def _fetch_chunk(chunk_meta: dict) -> Optional[Tuple[int, bytes]]:
-            endpoint = chunk_meta["endpoint"]
-            chunk_id = chunk_meta["chunk_id"]
-            expected_hash = chunk_meta["checksum_sha256"]
-            chunk_idx = chunk_meta["chunk_index"]
+        targets: List[Tuple[str, Sequence[str], bytes]] = []
+        chunk_meta_by_target: List[Dict[str, Any]] = []
+        for meta in chunks_info:
+            peer_id = meta.get("peer_id") or _extract_peer_id(meta.get("endpoint", ""))
+            if not peer_id:
+                continue
+            addrs: List[str] = [str(a) for a in (meta.get("addrs") or []) if a]
+            ep = meta.get("endpoint")
+            if ep and str(ep).startswith("/") and ep not in addrs:
+                addrs.append(str(ep))
+            req_bytes = storage_pb2.GetChunkRequest(chunk_id=meta["chunk_id"]).SerializeToString()
+            targets.append((peer_id, addrs, req_bytes))
+            chunk_meta_by_target.append(meta)
 
-            try:
-                stub = self._get_storage_stub(endpoint)
-                req = storage_pb2.GetChunkRequest(chunk_id=chunk_id)
-                resp = stub.GetChunk(req, timeout=10.0)
-                if not resp.found:
-                    return None
-
-                data = resp.data
-                actual_hash = hashlib.sha256(data).hexdigest()
-                if actual_hash != expected_hash:
-                    logger.warning(f"Corrupt chunk {chunk_id} from {endpoint}")
-                    return None
-
-                return chunk_idx, data
-            except Exception as e:
-                logger.warning(f"Failed to fetch chunk {chunk_id} from {endpoint}: {e}")
-                return None
-
-        available_blocks: List[bytes] = []
-        block_indices: List[int] = []
         seen_indices: set[int] = set()
 
-        executor = ThreadPoolExecutor(max_workers=max(1, len(chunks_info)))
-        try:
-            futures = [executor.submit(_fetch_chunk, meta) for meta in chunks_info]
-            for fut in as_completed(futures):
-                res = fut.result()
-                if res is not None:
-                    idx, data = res
-                    if idx in seen_indices:
-                        continue
-                    seen_indices.add(idx)
-                    available_blocks.append(data)
-                    block_indices.append(idx)
-                    if len(available_blocks) >= k:
-                        break
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+        def _validate_chunk(target_idx: int, resp_bytes: bytes) -> Optional[Tuple[int, bytes]]:
+            meta = chunk_meta_by_target[target_idx]
+            chunk_idx = int(meta["chunk_index"])
+            if chunk_idx in seen_indices:
+                return None
 
-        if len(available_blocks) < k:
+            resp = storage_pb2.GetChunkResponse.FromString(resp_bytes)
+            if not resp.found:
+                return None
+
+            data = resp.data
+            actual_hash = hashlib.sha256(data).hexdigest()
+            if actual_hash != meta["checksum_sha256"]:
+                logger.warning(
+                    "Corrupt chunk %s from %s",
+                    meta["chunk_id"],
+                    meta.get("peer_id") or meta.get("endpoint"),
+                )
+                return None
+
+            seen_indices.add(chunk_idx)
+            return chunk_idx, data
+
+        shards = self.p2p.rpc_call_first_k(
+            targets=targets,
+            method="GetChunk",
+            k=k,
+            validate_fn=_validate_chunk,
+            per_call_timeout=10.0,
+            overall_timeout=15.0,
+        )
+
+        if len(shards) < k:
             raise RuntimeError(
                 f"Failed to restore checkpoint [{checkpoint_id}]: only retrieved "
-                f"{len(available_blocks)}/{k} chunks required for RS reconstruction."
+                f"{len(shards)}/{k} chunks required for RS reconstruction."
             )
+
+        block_indices = [idx for idx, _ in shards]
+        available_blocks = [data for _, data in shards]
 
         codec = RSCodec(k=k, m=m)
         reconstructed_bytes = codec.decode(available_blocks, block_indices, original_length)
@@ -252,6 +306,8 @@ class ActiveNodeClient:
         serializer = get_serializer(serializer_to_use)
         payload, meta = serializer.deserialize(reconstructed_bytes)
         logger.info(
-            f"Successfully restored checkpoint [{checkpoint_id}] from {len(available_blocks)} surviving chunks."
+            "Successfully restored checkpoint [%s] from %d surviving chunks.",
+            checkpoint_id,
+            len(shards),
         )
         return payload, meta

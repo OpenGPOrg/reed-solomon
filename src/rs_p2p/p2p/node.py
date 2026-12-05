@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
 import logging
 from pathlib import Path
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import libp2p
 from libp2p.host.autonat.autonat import AutoNATService
@@ -44,6 +46,13 @@ from .trio_runner import TrioLoopRunner
 logger = logging.getLogger("P2PNode")
 
 RpcHandler = Callable[[bytes], bytes]
+R = TypeVar("R")
+
+
+def make_dht_target_key(seed: str | bytes) -> bytes:
+    """Create a 34-byte SHA-256 multihash target key compatible with py-libp2p FIND_NODE."""
+    raw = seed.encode("utf-8") if isinstance(seed, str) else bytes(seed)
+    return bytes([0x12, 0x20]) + hashlib.sha256(raw).digest()
 
 
 def default_relay_limits() -> RelayLimits:
@@ -80,6 +89,7 @@ class P2PNodeConfig:
     enable_autonat: bool = True
     relay_limits: Optional[RelayLimits] = None
     rpc_protocol: str = P2P_STORAGE_PROTOCOL
+    enable_rpc_server: Optional[bool] = None
     max_frame_bytes: int = P2P_MAX_FRAME_BYTES
 
 
@@ -138,6 +148,17 @@ class P2PNode:
     def primary_addr(self) -> str:
         addrs = self.all_addrs
         return addrs[0] if addrs else ""
+
+    @property
+    def bound_tcp_port(self) -> int:
+        for addr_str in self._listen_addrs:
+            try:
+                val = multiaddr.Multiaddr(addr_str).value_for_protocol("tcp")
+                if val is not None:
+                    return int(val)
+            except Exception:
+                continue
+        return 0
 
     def register_rpc_handler(self, method: str, handler: RpcHandler) -> None:
         with self._handlers_lock:
@@ -251,10 +272,11 @@ class P2PNode:
         except Exception as exc:
             logger.debug("Inbound stream closed with error: %s", exc)
         finally:
-            try:
-                await stream.close()
-            except Exception:
-                pass
+            with trio.CancelScope(shield=True):
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
 
     def _has_live_connection(self, host: Any, pid: ID) -> bool:
         try:
@@ -291,9 +313,10 @@ class P2PNode:
             if not self._has_live_connection(self._host, target_id):
                 await self._host.connect(pinfo)
 
-        if add_to_dht and self._dht is not None and str(target_id) != self._peer_id:
+        if str(target_id) != self._peer_id:
             await self._wait_for_identify_protocols(self._host, target_id)
-            await self._dht.add_peer(target_id)
+            if add_to_dht and self._dht is not None:
+                await self._dht.add_peer(target_id)
         return target_id
 
     async def _reserve_relay_async(self, relay_addr_str: str) -> str:
@@ -382,7 +405,15 @@ class P2PNode:
                 if dht_mode == DHTMode.SERVER:
                     self._install_client_isolation_guard(host, dht)
 
-            host.set_stream_handler(self.config.rpc_protocol, self._handle_rpc_stream)
+            with self._handlers_lock:
+                has_handlers = bool(self._rpc_handlers)
+            should_serve_rpc = (
+                self.config.enable_rpc_server
+                if self.config.enable_rpc_server is not None
+                else has_handlers
+            )
+            if should_serve_rpc:
+                host.set_stream_handler(self.config.rpc_protocol, self._handle_rpc_stream)
 
             listen_maddrs = self._build_listen_maddrs()
             async with AsyncExitStack() as stack:
@@ -432,7 +463,6 @@ class P2PNode:
                             exc,
                         )
 
-                # Trigger initial DHT table fill so SERVER peers learn neighbors beyond bootstrap
                 if dht is not None and (self.config.bootstrap_addrs or self.config.relay_addrs):
                     try:
                         await dht.peer_routing.find_closest_peers_network(
@@ -490,6 +520,20 @@ class P2PNode:
             timeout=timeout,
         )
 
+    def _collect_peer_addrs_locked(self, pid: ID, extra_addrs: Optional[Sequence[str]] = None) -> List[str]:
+        assert self._host is not None
+        pid_str = str(pid)
+        raw: List[str] = list(extra_addrs or [])
+        try:
+            for ma in self._host.get_peerstore().addrs(pid):
+                s = str(ma)
+                if f"/p2p/{pid_str}" not in s:
+                    s = f"{s}/p2p/{pid_str}"
+                raw.append(s)
+        except Exception:
+            pass
+        return raw
+
     async def _ensure_connected_async(
         self,
         pid: ID,
@@ -499,17 +543,7 @@ class P2PNode:
         if self._has_live_connection(self._host, pid):
             return
 
-        candidate_strs: List[str] = list(target_addrs or [])
-        try:
-            stored = self._host.get_peerstore().addrs(pid)
-            for ma in stored:
-                s = str(ma)
-                if f"/p2p/{pid}" not in s:
-                    s = f"{s}/p2p/{pid}"
-                candidate_strs.append(s)
-        except Exception:
-            pass
-
+        candidate_strs = self._collect_peer_addrs_locked(pid, extra_addrs=target_addrs)
         if not candidate_strs and self._dht is not None:
             try:
                 pinfo = await self._dht.find_peer(pid)
@@ -549,6 +583,15 @@ class P2PNode:
             raise P2PRpcError("UNAVAILABLE", f"Failed dialing peer {pid}: {last_exc}") from last_exc
         raise P2PRpcError("UNAVAILABLE", f"No reachable multiaddrs for peer {pid}")
 
+    async def _disconnect_quietly(self, pid: ID) -> None:
+        if self._host is None:
+            return
+        with trio.CancelScope(shield=True):
+            try:
+                await self._host.disconnect(pid)
+            except Exception:
+                pass
+
     async def _rpc_call_async(
         self,
         target_peer_id: str,
@@ -558,29 +601,52 @@ class P2PNode:
     ) -> bytes:
         assert self._host is not None
         pid = ID.from_string(target_peer_id)
-        await self._ensure_connected_async(pid, target_addrs=target_addrs)
 
-        try:
-            stream = await self._host.new_stream(pid, [self.config.rpc_protocol])
-        except Exception as exc:
-            raise P2PRpcError("UNAVAILABLE", f"new_stream failed to {target_peer_id}: {exc}") from exc
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            was_connected = self._has_live_connection(self._host, pid)
+            await self._ensure_connected_async(pid, target_addrs=target_addrs)
 
-        try:
-            req_frame = storage_pb2.RpcFrame(
-                method=method,
-                payload=payload,
-                is_end=True,
-            )
-            await write_frame(stream, req_frame, max_bytes=self.config.max_frame_bytes)
-            resp_frame = await read_frame(stream, max_bytes=self.config.max_frame_bytes)
-            if resp_frame.error_code:
-                raise P2PRpcError(resp_frame.error_code, resp_frame.error)
-            return resp_frame.payload
-        finally:
             try:
-                await stream.close()
-            except Exception:
-                pass
+                stream = await self._host.new_stream(pid, [self.config.rpc_protocol])
+            except Exception as exc:
+                last_exc = exc
+                await self._disconnect_quietly(pid)
+                if was_connected and attempt == 0:
+                    continue
+                raise P2PRpcError("UNAVAILABLE", f"new_stream failed to {target_peer_id}: {exc}") from exc
+
+            try:
+                req_frame = storage_pb2.RpcFrame(
+                    method=method,
+                    payload=payload,
+                    is_end=True,
+                )
+                await write_frame(stream, req_frame, max_bytes=self.config.max_frame_bytes)
+                resp_frame = await read_frame(stream, max_bytes=self.config.max_frame_bytes)
+                if resp_frame.error_code:
+                    raise P2PRpcError(resp_frame.error_code, resp_frame.error)
+                return resp_frame.payload
+            except P2PRpcError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                await self._disconnect_quietly(pid)
+                if was_connected and attempt == 0:
+                    continue
+                raise P2PRpcError(
+                    "UNAVAILABLE", f"RPC '{method}' to {target_peer_id} failed: {exc}"
+                ) from exc
+            finally:
+                with trio.CancelScope(shield=True):
+                    try:
+                        await stream.close()
+                    except Exception:
+                        pass
+
+        raise P2PRpcError(
+            "UNAVAILABLE", f"RPC '{method}' to {target_peer_id} failed: {last_exc}"
+        )
 
     def rpc_call(
         self,
@@ -599,6 +665,208 @@ class P2PNode:
             target_addrs,
             timeout=timeout,
         )
+
+    def rpc_call_first_k(
+        self,
+        targets: Sequence[Tuple[str, Sequence[str], bytes]],
+        method: str,
+        k: int,
+        validate_fn: Callable[[int, bytes], Optional[R]],
+        per_call_timeout: float = 10.0,
+        overall_timeout: Optional[float] = None,
+    ) -> List[R]:
+        """Fan out RPC calls concurrently and cancel remaining tasks once k valid results arrive."""
+        if k <= 0 or not targets:
+            return []
+
+        async def _fanout() -> List[R]:
+            results: List[R] = []
+
+            async def _worker(
+                idx: int,
+                peer_id: str,
+                addrs: Sequence[str],
+                req_payload: bytes,
+                nursery: trio.Nursery,
+            ) -> None:
+                with trio.move_on_after(per_call_timeout):
+                    try:
+                        resp_bytes = await self._rpc_call_async(
+                            peer_id,
+                            method,
+                            req_payload,
+                            target_addrs=addrs,
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "rpc_call_first_k(%s) target %s failed: %s",
+                            method,
+                            peer_id,
+                            exc,
+                        )
+                        return
+
+                    if len(results) >= k:
+                        return
+                    validated = validate_fn(idx, resp_bytes)
+                    if validated is not None and len(results) < k:
+                        results.append(validated)
+                        if len(results) >= k:
+                            nursery.cancel_scope.cancel()
+
+            async with trio.open_nursery() as nursery:
+                for idx, (peer_id, addrs, req_payload) in enumerate(targets):
+                    nursery.start_soon(_worker, idx, peer_id, addrs, req_payload, nursery)
+
+            return results
+
+        timeout = overall_timeout if overall_timeout is not None else (per_call_timeout + 5.0)
+        return self._runner.run(_fanout, timeout=timeout)
+
+    def get_peer_addrs(self, peer_id: str) -> List[str]:
+        """Return known multiaddrs (with /p2p/<peer_id>) from peerstore."""
+        if not self.is_running:
+            return []
+
+        async def _addrs() -> List[str]:
+            assert self._host is not None
+            pid = ID.from_string(peer_id)
+            return list(dict.fromkeys(self._collect_peer_addrs_locked(pid)))
+
+        return self._runner.run(_addrs, timeout=5.0)
+
+    def _iter_storage_peer_ids_locked(self, target_proto: str) -> List[ID]:
+        assert self._host is not None
+        candidates: List[ID] = []
+        if self._dht is not None:
+            candidates.extend(self._dht.routing_table.get_peer_ids())
+        candidates.extend(self._host.get_connected_peers())
+
+        out: List[ID] = []
+        seen = set()
+        peerstore = self._host.get_peerstore()
+        for pid in candidates:
+            pid_str = str(pid)
+            if pid_str == self._peer_id or pid_str in seen:
+                continue
+            seen.add(pid_str)
+            try:
+                protos = peerstore.get_protocols(pid)
+                if protos and target_proto not in protos:
+                    continue
+            except Exception:
+                pass
+            out.append(pid)
+        return out
+
+    def is_storage_peer(self, peer_id: str, protocol: Optional[str] = None) -> bool:
+        """Return False if peer_id is identified and lacks target protocol; True otherwise."""
+        if not self.is_running or not peer_id or peer_id == self._peer_id:
+            return False
+        target_proto = protocol or self.config.rpc_protocol
+
+        async def _check() -> bool:
+            assert self._host is not None
+            try:
+                protos = self._host.get_peerstore().get_protocols(ID.from_string(peer_id))
+                if protos and target_proto not in protos:
+                    return False
+            except Exception:
+                pass
+            return True
+
+        return self._runner.run(_check, timeout=5.0)
+
+    def known_storage_peers(self, protocol: Optional[str] = None) -> List[str]:
+        """Return peer IDs from routing table & live conns excluding non-storage peers."""
+        if not self.is_running:
+            return []
+        target_proto = protocol or self.config.rpc_protocol
+
+        async def _peers() -> List[str]:
+            return [str(pid) for pid in self._iter_storage_peer_ids_locked(target_proto)]
+
+        return self._runner.run(_peers, timeout=5.0)
+
+    def known_storage_peer_addrs(
+        self, protocol: Optional[str] = None
+    ) -> List[Tuple[str, List[str]]]:
+        """Return (peer_id, multiaddrs) pairs for known storage peers in a single Trio hop."""
+        if not self.is_running:
+            return []
+        target_proto = protocol or self.config.rpc_protocol
+
+        async def _peer_addrs() -> List[Tuple[str, List[str]]]:
+            out: List[Tuple[str, List[str]]] = []
+            for pid in self._iter_storage_peer_ids_locked(target_proto):
+                addrs = list(dict.fromkeys(self._collect_peer_addrs_locked(pid)))
+                out.append((str(pid), addrs))
+            return out
+
+        return self._runner.run(_peer_addrs, timeout=5.0)
+
+    def export_known_peer_addrs(self) -> List[str]:
+        """Return reachable multiaddrs for known storage-capable peers for disk persistence."""
+        if not self.is_running:
+            return []
+
+        async def _export() -> List[str]:
+            out: List[str] = []
+            seen_addrs = set()
+            for pid in self._iter_storage_peer_ids_locked(self.config.rpc_protocol):
+                for addr in self._collect_peer_addrs_locked(pid):
+                    if addr not in seen_addrs:
+                        seen_addrs.add(addr)
+                        out.append(addr)
+            return out
+
+        return self._runner.run(_export, timeout=5.0)
+
+    def dht_local_get(self, key: str) -> Optional[bytes]:
+        """Return locally stored KadDHT value if present and unexpired."""
+        if self._dht is None or not self.is_running:
+            return None
+
+        async def _local_get() -> Optional[bytes]:
+            assert self._dht is not None
+            rec = self._dht.value_store.get(key.encode("utf-8"))
+            return rec.value if rec is not None else None
+
+        return self._runner.run(_local_get, timeout=5.0)
+
+    def dht_refresh_and_republish(self, timeout: float = 15.0) -> None:
+        """Refresh KadDHT routing table and push unexpired local records to neighbors."""
+        if self._dht is None or not self.is_running:
+            return
+
+        async def _maint() -> None:
+            assert self._dht is not None
+            await self._dht.refresh_routing_table()
+            now = time.time()
+            records = list(self._dht.value_store.store.items())
+            for key_bytes, (record, validity) in records:
+                if validity is not None and validity > 0 and validity <= now:
+                    continue
+                target_key = make_dht_target_key(key_bytes)
+                closest = await self._dht.peer_routing.find_closest_peers_network(
+                    target_key, count=20
+                )
+                candidates = list(
+                    dict.fromkeys(
+                        list(closest) + list(self._dht.routing_table.get_peer_ids())
+                    )
+                )
+                for pid in candidates:
+                    if str(pid) == self._peer_id:
+                        continue
+                    try:
+                        await self._dht.value_store._store_at_peer(
+                            pid, key_bytes, record.value, record=record
+                        )
+                    except Exception as exc:
+                        logger.debug("Republish to %s failed: %s", pid, exc)
+
+        self._runner.run(_maint, timeout=timeout)
 
     def dht_put_value(self, key: str, value: bytes, timeout: float = 15.0) -> None:
         """Store a validated namespaced record into KadDHT."""
@@ -709,5 +977,6 @@ class P2PRelayServer(P2PNode):
                 enable_dcutr=True,
                 enable_autonat=True,
                 relay_limits=relay_limits or default_relay_limits(),
+                enable_rpc_server=False,
             )
         )
