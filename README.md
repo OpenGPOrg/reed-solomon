@@ -93,6 +93,7 @@ reed-solomon/
 │   └── test_p2p_pipeline.py        # End-to-end integration test (offload + dropout + recovery)
 │
 ├── DECISIONS.md                    # Architecture & engineering decision records (ADRs)
+├── P2P_MIGRATION_PLAN.md           # py-libp2p NAT traversal & TLS 1.3 migration plan
 ├── TODO.md                         # Resolved bug tracker & future enhancements
 ├── main.py                         # CLI tool for demos, peer daemons, seed, store/restore
 └── pyproject.toml
