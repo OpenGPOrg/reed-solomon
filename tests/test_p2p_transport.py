@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from libp2p.crypto.ed25519 import create_new_key_pair
 from libp2p.peer.id import ID
 
 from rs_p2p.p2p import (
@@ -311,11 +312,84 @@ def test_kad_dht_six_localhost_servers_and_client_mode_isolation() -> None:
     print("✓ test_kad_dht_six_localhost_servers_and_client_mode_isolation passed")
 
 
+def test_tls_rejects_tampered_peer_id() -> None:
+    victim = P2PNode(
+        P2PNodeConfig(
+            role="passive",
+            listen_host="127.0.0.1",
+            listen_port=0,
+            enable_dht=False,
+        )
+    )
+    dialer = P2PNode(
+        P2PNodeConfig(
+            role="active",
+            listen_host="127.0.0.1",
+            listen_port=-1,
+            enable_dht=False,
+        )
+    )
+    victim.register_rpc_handler(
+        "GetHealth",
+        lambda _raw: storage_pb2.HealthResponse(
+            node_id="victim",
+            status="healthy",
+            chunk_count=0,
+            free_bytes=1024,
+        ).SerializeToString(),
+    )
+
+    victim.start()
+    dialer.start()
+    try:
+        wrong_kp = create_new_key_pair()
+        wrong_pid = str(ID.from_pubkey(wrong_kp.public_key))
+        assert wrong_pid != victim.peer_id
+        spoofed_addr = victim.listen_addrs[0].split("/p2p/")[0] + f"/p2p/{wrong_pid}"
+
+        req_bytes = storage_pb2.HealthRequest().SerializeToString()
+        rejected = False
+        try:
+            dialer.rpc_call(
+                wrong_pid,
+                "GetHealth",
+                req_bytes,
+                target_addrs=[spoofed_addr],
+                timeout=5.0,
+            )
+        except P2PRpcError as exc:
+            assert exc.error_code == "UNAVAILABLE", f"Expected UNAVAILABLE, got {exc.error_code}"
+            rejected = True
+        assert rejected, "Expected TLS handshake to reject spoofed/tampered PeerID"
+        assert victim.peer_id not in dialer.connected_peers()
+
+        # Genuine PeerID + multiaddrs still succeeds cleanly
+        ok_raw = dialer.rpc_call(
+            victim.peer_id,
+            "GetHealth",
+            req_bytes,
+            target_addrs=victim.listen_addrs,
+            timeout=5.0,
+        )
+        health = storage_pb2.HealthResponse.FromString(ok_raw)
+        assert health.status == "healthy"
+    finally:
+        dialer.stop()
+        victim.stop()
+
+    alive_p2p = [
+        t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("p2p-")
+    ]
+    assert not alive_p2p, f"Dangling p2p Trio threads after shutdown: {alive_p2p}"
+    print("✓ test_tls_rejects_tampered_peer_id passed")
+
+
 def main() -> None:
     test_ed25519_identity_persistence()
     test_tls_rpc_echo_8mib_and_error_handling()
     test_circuit_relay_v2_relayed_tls_2mib_payload()
     test_kad_dht_six_localhost_servers_and_client_mode_isolation()
+    test_tls_rejects_tampered_peer_id()
     print("\nAll Phase 1 py-libp2p transport tests passed!")
 
 

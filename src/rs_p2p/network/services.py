@@ -161,10 +161,12 @@ class StorageServicer:
         assert self.p2p_node is not None
         self_pid = self.p2p_node.peer_id
         dedup_pids: Dict[str, List[str]] = {}
-        for pid, addrs in self.p2p_node.known_storage_peer_addrs(protocol=P2P_STORAGE_PROTOCOL):
+        for pid, addrs, is_live_storage in self.p2p_node.known_storage_peers_detail(
+            protocol=P2P_STORAGE_PROTOCOL
+        ):
             if not pid or pid == self_pid or pid in dedup_pids:
                 continue
-            if addrs:
+            if addrs or is_live_storage:
                 dedup_pids[pid] = list(addrs)
 
         needed_remote = max(1, total_chunks - 1)
@@ -182,7 +184,9 @@ class StorageServicer:
                 addrs = self.p2p_node.get_peer_addrs(pid)
                 if not addrs:
                     addrs = self.p2p_node.dht_find_peer(pid)
-                if not addrs:
+                if not addrs and not self.p2p_node.has_live_storage_connection(
+                    pid, protocol=P2P_STORAGE_PROTOCOL
+                ):
                     continue
                 dedup_pids[pid] = addrs
 

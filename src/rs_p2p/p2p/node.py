@@ -93,6 +93,59 @@ class P2PNodeConfig:
     max_frame_bytes: int = P2P_MAX_FRAME_BYTES
 
 
+class _CircuitRegistryShim:
+    """Dict-like shim preventing py-libp2p 0.8.3 _active_relays peer-ID collisions."""
+
+    def __init__(self, live_circuits: Dict[Tuple[int, int], Tuple[Any, Any]]) -> None:
+        self._live_circuits = live_circuits
+
+    def __setitem__(self, _key: Any, _value: Any) -> None:
+        return None
+
+    def __contains__(self, _key: Any) -> bool:
+        return False
+
+    def values(self) -> List[Tuple[Any, Any]]:
+        return list(self._live_circuits.values())
+
+    def clear(self) -> None:
+        self._live_circuits.clear()
+
+
+class _SafeCircuitV2Protocol(CircuitV2Protocol):
+    """CircuitV2Protocol subclass isolating teardown to each circuit's own stream pair."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._live_circuits: Dict[Tuple[int, int], Tuple[Any, Any]] = {}
+        self._active_relays = _CircuitRegistryShim(self._live_circuits)  # type: ignore[assignment]
+
+    async def _relay_data(
+        self,
+        src_stream: Any,
+        dst_stream: Any,
+        peer_id: Any,
+        deadline: Optional[float] = None,
+        circuit_data_limit: Optional[List[int]] = None,
+    ) -> None:
+        a, b = id(src_stream), id(dst_stream)
+        pair_key = (a, b) if a <= b else (b, a)
+        self._live_circuits[pair_key] = (src_stream, dst_stream)
+        try:
+            await super()._relay_data(
+                src_stream,
+                dst_stream,
+                peer_id,
+                deadline=deadline,
+                circuit_data_limit=circuit_data_limit,
+            )
+        finally:
+            self._live_circuits.pop(pair_key, None)
+            with trio.CancelScope(shield=True):
+                await self._close_stream(src_stream)
+                await self._close_stream(dst_stream)
+
+
 class P2PNode:
     """Synchronous facade over a Trio-hosted py-libp2p node with TLS 1.3 and NAT traversal."""
 
@@ -214,6 +267,35 @@ class P2PNode:
 
         dht.routing_table.add_peer = _guarded_add_peer  # type: ignore[method-assign]
 
+    def _install_dht_peer_routing_guard(self, host: Any, dht: KadDHT) -> None:
+        """Skip DHT queries and filter results for identified peers lacking the KAD protocol."""
+        proto_str = str(dht.protocol_id)
+
+        def _is_non_kad_peer(pid: ID) -> bool:
+            try:
+                protos = host.get_peerstore().get_protocols(pid)
+                if protos is not None and len(protos) > 0 and proto_str not in protos:
+                    return True
+            except Exception:
+                pass
+            return False
+
+        orig_query = dht.peer_routing._query_peer_for_closest
+
+        async def _guarded_query(peer: ID, target_key: bytes) -> List[ID]:
+            if _is_non_kad_peer(peer):
+                return []
+            return await orig_query(peer, target_key)
+
+        orig_find_closest = dht.peer_routing.find_closest_peers_network
+
+        async def _guarded_find_closest(target_key: bytes, count: int = 20) -> List[ID]:
+            peers = await orig_find_closest(target_key, count=count)
+            return [p for p in peers if not _is_non_kad_peer(p)]
+
+        dht.peer_routing._query_peer_for_closest = _guarded_query  # type: ignore[method-assign]
+        dht.peer_routing.find_closest_peers_network = _guarded_find_closest  # type: ignore[method-assign]
+
     async def _handle_rpc_stream(self, stream: Any) -> None:
         try:
             req_frame = await read_frame(stream, max_bytes=self.config.max_frame_bytes)
@@ -280,10 +362,25 @@ class P2PNode:
 
     def _has_live_connection(self, host: Any, pid: ID) -> bool:
         try:
-            conns = host.get_network().connections.get(pid)
-            return bool(conns)
+            conns = host.get_network().get_connections(pid)
+            return any(not getattr(c, "is_closed", False) for c in conns)
         except Exception:
-            return False
+            try:
+                conns = host.get_network().connections.get(pid) or []
+                return any(not getattr(c, "is_closed", False) for c in conns)
+            except Exception:
+                return False
+
+    async def _purge_closed_connections_async(self, pid: ID) -> None:
+        """Purge stale closed Swarm connections so BasicHost.connect() won't short-circuit."""
+        if self._host is None or self._has_live_connection(self._host, pid):
+            return
+        try:
+            conns = self._host.get_network().get_connections(pid)
+        except Exception:
+            conns = []
+        if conns:
+            await self._disconnect_quietly(pid)
 
     async def _wait_for_identify_protocols(self, host: Any, pid: ID, max_wait: float = 0.5) -> None:
         deadline = trio.current_time() + max_wait
@@ -303,14 +400,20 @@ class P2PNode:
             relay_ma, target_id = self._circuit_transport.parse_circuit_ma(ma)
             relay_pinfo = info_from_p2p_addr(relay_ma)
             if not self._has_live_connection(self._host, relay_pinfo.peer_id):
+                await self._purge_closed_connections_async(relay_pinfo.peer_id)
                 await self._host.connect(relay_pinfo)
+                await self._wait_for_identify_protocols(
+                    self._host, relay_pinfo.peer_id, max_wait=0.2
+                )
             self._host.get_peerstore().add_addrs(target_id, [ma], ttl=3600)
             if not self._has_live_connection(self._host, target_id):
+                await self._purge_closed_connections_async(target_id)
                 await self._circuit_transport.dial(ma)
         else:
             pinfo = info_from_p2p_addr(ma)
             target_id = pinfo.peer_id
             if not self._has_live_connection(self._host, target_id):
+                await self._purge_closed_connections_async(target_id)
                 await self._host.connect(pinfo)
 
         if str(target_id) != self._peer_id:
@@ -327,6 +430,7 @@ class P2PNode:
         relay_ma = multiaddr.Multiaddr(relay_addr_str)
         relay_pinfo = info_from_p2p_addr(relay_ma)
         if not self._has_live_connection(self._host, relay_pinfo.peer_id):
+            await self._purge_closed_connections_async(relay_pinfo.peer_id)
             await self._host.connect(relay_pinfo)
 
         stream = await self._host.new_stream(relay_pinfo.peer_id, [HOP_PROTOCOL_ID])
@@ -373,7 +477,7 @@ class P2PNode:
                 max_circuit_duration=limits.duration,
                 max_circuit_bytes=limits.data,
             )
-            relay_protocol = CircuitV2Protocol(host, limits=limits, allow_hop=allow_hop)
+            relay_protocol = _SafeCircuitV2Protocol(host, limits=limits, allow_hop=allow_hop)
             circuit_transport = CircuitV2Transport(host, relay_protocol, relay_config)
 
             dcutr: Optional[DCUtRProtocol] = None
@@ -404,6 +508,7 @@ class P2PNode:
                 )
                 if dht_mode == DHTMode.SERVER:
                     self._install_client_isolation_guard(host, dht)
+                self._install_dht_peer_routing_guard(host, dht)
 
             with self._handlers_lock:
                 has_handlers = bool(self._rpc_handlers)
@@ -611,6 +716,10 @@ class P2PNode:
                 stream = await self._host.new_stream(pid, [self.config.rpc_protocol])
             except Exception as exc:
                 last_exc = exc
+                if "protocol not supported" in str(exc).lower():
+                    raise P2PRpcError(
+                        "UNAVAILABLE", f"new_stream failed to {target_peer_id}: {exc}"
+                    ) from exc
                 await self._disconnect_quietly(pid)
                 if was_connected and attempt == 0:
                     continue
@@ -675,50 +784,96 @@ class P2PNode:
         per_call_timeout: float = 10.0,
         overall_timeout: Optional[float] = None,
     ) -> List[R]:
-        """Fan out RPC calls concurrently and cancel remaining tasks once k valid results arrive."""
+        """Fan out RPC calls concurrently and return as soon as k valid results arrive.
+
+        Prioritizes targets with live Swarm connections so dead peers do not need
+        to be dialed when k live peers already satisfy quorum, and avoids cancelling
+        in-flight TLS/Yamux relay dials mid-write.
+        """
         if k <= 0 or not targets:
             return []
 
         async def _fanout() -> List[R]:
+            assert self._host is not None
+            assert self._nursery is not None
             results: List[R] = []
+            finished = [False]
 
-            async def _worker(
-                idx: int,
-                peer_id: str,
-                addrs: Sequence[str],
-                req_payload: bytes,
-                nursery: trio.Nursery,
+            async def _run_batch(
+                batch: Sequence[Tuple[int, str, Sequence[str], bytes]],
+                batch_timeout: float,
             ) -> None:
-                with trio.move_on_after(per_call_timeout):
+                if not batch or len(results) >= k:
+                    return
+                done_event = trio.Event()
+                remaining = [len(batch)]
+
+                async def _worker(
+                    idx: int,
+                    peer_id: str,
+                    addrs: Sequence[str],
+                    req_payload: bytes,
+                ) -> None:
                     try:
-                        resp_bytes = await self._rpc_call_async(
-                            peer_id,
-                            method,
-                            req_payload,
-                            target_addrs=addrs,
-                        )
-                    except Exception as exc:
-                        logger.debug(
-                            "rpc_call_first_k(%s) target %s failed: %s",
-                            method,
-                            peer_id,
-                            exc,
-                        )
-                        return
+                        with trio.move_on_after(per_call_timeout):
+                            try:
+                                resp_bytes = await self._rpc_call_async(
+                                    peer_id,
+                                    method,
+                                    req_payload,
+                                    target_addrs=addrs,
+                                )
+                            except Exception as exc:
+                                logger.debug(
+                                    "rpc_call_first_k(%s) target %s failed: %s",
+                                    method,
+                                    peer_id,
+                                    exc,
+                                )
+                                return
 
-                    if len(results) >= k:
-                        return
-                    validated = validate_fn(idx, resp_bytes)
-                    if validated is not None and len(results) < k:
-                        results.append(validated)
-                        if len(results) >= k:
-                            nursery.cancel_scope.cancel()
+                            if finished[0] or len(results) >= k:
+                                return
+                            validated = validate_fn(idx, resp_bytes)
+                            if not finished[0] and validated is not None and len(results) < k:
+                                results.append(validated)
+                                if len(results) >= k:
+                                    done_event.set()
+                    finally:
+                        remaining[0] -= 1
+                        if remaining[0] <= 0:
+                            done_event.set()
 
-            async with trio.open_nursery() as nursery:
-                for idx, (peer_id, addrs, req_payload) in enumerate(targets):
-                    nursery.start_soon(_worker, idx, peer_id, addrs, req_payload, nursery)
+                for idx, peer_id, addrs, req_payload in batch:
+                    self._nursery.start_soon(_worker, idx, peer_id, addrs, req_payload)
 
-            return results
+                with trio.move_on_after(batch_timeout):
+                    await done_event.wait()
+
+            connected_batch: List[Tuple[int, str, Sequence[str], bytes]] = []
+            disconnected_batch: List[Tuple[int, str, Sequence[str], bytes]] = []
+            for idx, (peer_id, addrs, req_payload) in enumerate(targets):
+                is_live = False
+                try:
+                    is_live = self._has_live_connection(self._host, ID.from_string(peer_id))
+                except Exception:
+                    is_live = False
+                entry = (idx, peer_id, addrs, req_payload)
+                if is_live:
+                    connected_batch.append(entry)
+                else:
+                    disconnected_batch.append(entry)
+
+            try:
+                if len(connected_batch) >= k:
+                    await _run_batch(connected_batch, per_call_timeout)
+                    if len(results) < k and disconnected_batch:
+                        await _run_batch(disconnected_batch, per_call_timeout)
+                else:
+                    await _run_batch(connected_batch + disconnected_batch, per_call_timeout)
+                return list(results)
+            finally:
+                finished[0] = True
 
         timeout = overall_timeout if overall_timeout is not None else (per_call_timeout + 5.0)
         return self._runner.run(_fanout, timeout=timeout)
@@ -804,6 +959,70 @@ class P2PNode:
             return out
 
         return self._runner.run(_peer_addrs, timeout=5.0)
+
+    def has_live_connection(self, peer_id: str) -> bool:
+        """Return True if this node currently holds a non-closed Swarm connection to peer_id."""
+        if not self.is_running or not peer_id:
+            return False
+
+        async def _check_conn() -> bool:
+            assert self._host is not None
+            return self._has_live_connection(self._host, ID.from_string(peer_id))
+
+        try:
+            return bool(self._runner.run(_check_conn, timeout=5.0))
+        except Exception:
+            return False
+
+    def has_live_storage_connection(
+        self, peer_id: str, protocol: Optional[str] = None
+    ) -> bool:
+        """Return True iff peer_id has a live Swarm connection AND explicitly advertises target protocol."""
+        if not self.is_running or not peer_id:
+            return False
+        target_proto = protocol or self.config.rpc_protocol
+
+        async def _check() -> bool:
+            assert self._host is not None
+            pid = ID.from_string(peer_id)
+            if not self._has_live_connection(self._host, pid):
+                return False
+            try:
+                protos = self._host.get_peerstore().get_protocols(pid)
+            except Exception:
+                return False
+            return bool(protos and target_proto in protos)
+
+        try:
+            return bool(self._runner.run(_check, timeout=5.0))
+        except Exception:
+            return False
+
+    def known_storage_peers_detail(
+        self, protocol: Optional[str] = None
+    ) -> List[Tuple[str, List[str], bool]]:
+        """Return (peer_id, multiaddrs, is_live_storage) tuples for known storage peers."""
+        if not self.is_running:
+            return []
+        target_proto = protocol or self.config.rpc_protocol
+
+        async def _detail() -> List[Tuple[str, List[str], bool]]:
+            assert self._host is not None
+            peerstore = self._host.get_peerstore()
+            out: List[Tuple[str, List[str], bool]] = []
+            for pid in self._iter_storage_peer_ids_locked(target_proto):
+                addrs = list(dict.fromkeys(self._collect_peer_addrs_locked(pid)))
+                try:
+                    protos = peerstore.get_protocols(pid)
+                except Exception:
+                    protos = None
+                is_live_storage = self._has_live_connection(self._host, pid) and bool(
+                    protos and target_proto in protos
+                )
+                out.append((str(pid), addrs, is_live_storage))
+            return out
+
+        return self._runner.run(_detail, timeout=5.0)
 
     def export_known_peer_addrs(self) -> List[str]:
         """Return reachable multiaddrs for known storage-capable peers for disk persistence."""

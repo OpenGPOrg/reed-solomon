@@ -3,46 +3,42 @@
 ## Resolved Issues
 
 ### 1. [Resolved] Prevent Client-Only `ActiveNodeClient` (`port=0`) from Polluting DHT `RoutingTable`
-- **Resolution:** Enforced Kademlia Server Mode vs. Client Mode (`is_routable_server_contact()` in `src/rs_p2p/dht/node.py`). `DHTServicer._record_sender()`, `rpc_find_node`, and `rpc_find_value` ignore contacts with `role != "passive"`, `port <= 0`, or unspecified hosts (`""`, `"0.0.0.0"`, `"::"`). Active-compute `NS1` coordination was also decoupled and removed from `rs_p2p`.
-- **Verified by:** `tests/test_dht_and_bugfixes.py::test_active_client_does_not_pollute_routing_table`.
+- **Resolution:** Enforced Kademlia Server Mode vs. Client Mode (`_install_client_isolation_guard()` in `src/rs_p2p/p2p/node.py` + `DHTMode.SERVER` / `DHTMode.CLIENT` with `listen_port=-1`). Only passive peers advertising `P2P_STORAGE_PROTOCOL` enter passive routing tables.
+- **Verified by:** `tests/test_p2p_transport.py::test_kad_dht_six_localhost_servers_and_client_mode_isolation` and `tests/test_dht_and_bugfixes.py::test_active_client_does_not_pollute_routing_table`.
 
 ### 2. [Resolved] Passive Node Selection, Load-Balancing & Failover
-- **Resolution:** Moved RS encoding and chunk dispersal onto the passive layer (`StorageServicer.StoreCheckpoint`). `ActiveNodeClient.send_checkpoint_activations()` selects a random passive relay via `discover_random_passive_peers()` with caller-side relay failover. The receiving passive coordinator stores chunk `#0` locally, orders remote peers by XOR distance to `hash_key(checkpoint_id)`, and uses a `backup_queue` for chunk upload failover (rolling back partial chunks if fewer than `k + m` succeed).
+- **Resolution:** Moved RS encoding and chunk dispersal onto the passive layer (`StorageServicer.StoreCheckpoint`). `ActiveNodeClient.send_checkpoint_activations()` selects a random passive relay via `_select_relay_candidates()` with caller-side relay failover. The receiving passive coordinator stores chunk `#0` locally, orders remote peers by SHA-256 XOR distance to `checkpoint_id`, and uses a `backup_queue` for chunk upload failover (rolling back partial chunks if fewer than `k + m` succeed).
 - **Verified by:** `tests/test_dht_and_bugfixes.py::test_passive_raid_offload_local_chunk_and_failover` and `tests/test_p2p_pipeline.py`.
 
-### 3. [Resolved] Use `resp.responder` in `rpc_ping` & Deduplicate Endpoints Across Buckets
-- **Resolution:** `KademliaNode.rpc_ping` constructs the `Contact` from `PingResponse.responder` (falling back to `target.host` when responder advertises `0.0.0.0`). `RoutingTable.add_contact` deduplicates by `(host, port)` across all 160 K-buckets so stale guessed-ID contacts cannot cause multiple chunks to land on the same physical node.
-- **Verified by:** `tests/test_dht_and_bugfixes.py::test_rpc_ping_uses_responder_and_deduplicates_endpoints`.
+### 3. [Resolved] Use Actual Peer Identities & Deduplicate Physical Endpoints Across Buckets
+- **Resolution:** Every passive node derives its canonical `PeerID` from its persistent Ed25519 keypair (`<storage_dir>/peer.key`), and `StorageServicer` / `ActiveNodeClient` deduplicate candidates strictly by `peer_id` so one physical node never receives multiple shards of the same checkpoint.
+- **Verified by:** `tests/test_p2p_transport.py::test_ed25519_identity_persistence` and `tests/test_dht_and_bugfixes.py`.
 
-### 4. [Resolved] Seed & Peer Restart Resilience (Disk-Backed DHT State + Maintenance Loop)
-- **Resolution:** `KademliaNode` atomically persists `routing_table.json` and `dht_store.json` (with expiration timestamps) in `storage_dir`. On startup, `PassivePeerServer` reloads persisted state, re-pings known contacts even when `--seeds` is empty, and runs periodic background `refresh_routing_table()` and `republish_store()` maintenance.
+### 4. [Resolved] Seed & Peer Restart Resilience (Disk-Backed State + Maintenance Loop)
+- **Resolution:** `PassivePeerServer` persists `peer.key`, `known_peers.json`, and Trio `KadDHT` state in `storage_dir`. On startup, `PassivePeerServer` reloads persisted state, reconnects to known peers even when `--seeds` is empty, and runs periodic background `dht_refresh_and_republish()` maintenance.
 - **Verified by:** `tests/test_dht_and_bugfixes.py::test_seed_restart_persistence_and_republish`.
 
+### 5. [Resolved] Multi-Seed Split-Brain & Startup Order Race (`main.py seed` / `PassivePeerServer`)
+- **Resolution:** Migrated `rs_p2p` onto native `py-libp2p` `KadDHT`, added `--seeds` support to `main.py seed` so multiple genesis seeds can interconnect, and persisted discovered multiaddrs in `<storage_dir>/known_peers.json` across restarts. `known_storage_peer_addrs()` + fallback DHT discovery cleanly locate connected storage peers without split-brain islands.
+- **Verified by:** `tests/test_dht_and_bugfixes.py::test_seed_restart_persistence_and_republish` and `tests/test_p2p_pipeline.py`.
+
+### 6. [Resolved] Aggressive `grpc.min_reconnect_backoff_ms = 200` on Wi-Fi LAN
+- **Resolution:** Removed gRPC transport and legacy custom DHT code (`proto/dht.proto`, `src/rs_p2p/dht/`, `storage_pb2_grpc.py`) in favor of `/opengp/storage/1.0.0` `RpcFrame` streams over `py-libp2p` (`TLS 1.3`, Circuit Relay v2, DCUtR, AutoNAT) and removed unused gRPC constants from `src/rs_p2p/config.py`.
+- **Verified by:** `tests/test_p2p_transport.py`, `tests/test_dht_and_bugfixes.py::test_relayed_passive_peer_store_and_restore`, and cross-repo `opengp-active-node/tests/test_p2p_m4_e2e.py`.
+
+### 7. [Resolved] Mutual TLS 1.3 & Cross-NAT Passive Peer Connectivity
+- **Resolution:** Added `libp2p-tls` (`/tls/1.0.0`) bound to persistent Ed25519 `peer.key` identities, optional swarm `--psk`, `P2PRelayServer` (`main.py relay` with `4 GiB` circuit limits), DCUtR, and AutoNAT.
+- **Verified by:** `tests/test_p2p_transport.py` (including `test_tls_rejects_tampered_peer_id` and `test_circuit_relay_v2_relayed_tls_2mib_payload`) and `tests/test_dht_and_bugfixes.py::test_relayed_passive_peer_store_and_restore`.
+
 ---
 
-## Additional Bugs Fixed During Audit
-- **`DHTServicer.FindValue` & `iterative_find_value`:** Fixed `FindValue` to sort closer contacts by `hash_key(request.key)` (instead of `sender.node_id`); fixed `iterative_find_value` to traverse `closer_contacts`, prune dead peers, and accept valid empty `b""` values (`value is not None`).
-- **`KademliaNode.lookup_node`:** Fixed premature loop termination after `ALPHA=3` unqueried failures and ensured unreachable peers are excluded from the returned shortlist.
-- **`KademliaNode.iterative_store`:** Stopped Client-Mode nodes (`is_server=False`) from storing locally and returning false-positive `success_count = 1`.
-- **gRPC Limits & Reconnect Pooling:** Raised max gRPC send/receive message size to `64 MiB`, isolated channel pools with `grpc.use_local_subchannel_pool=1` and fast reconnect backoff (`200ms..2000ms`), and awaited `server.stop(grace).wait()` + port bind verification on `PassivePeerServer`.
-- **`receive_backup` Fast Early Termination:** Replaced `with ThreadPoolExecutor` with explicit `shutdown(wait=False, cancel_futures=True)` and duplicate `chunk_index` protection so recovery does not stall on unresponsive peers once `k` shards arrive.
-- **Concurrency & Atomic Disk Writes:** Added `RLock` protection across `RoutingTable`, `_store`, and channel pools; made `DiskStorage.write_chunk` and DHT JSON persistence atomic via `NamedTemporaryFile` + `os.replace` with `chunk_id` validation.
-
----
-
-## Open Issues (Multi-Laptop Integration Findings)
-
-### 5. [Open] Multi-Seed Split-Brain & Startup Order Race (`main.py seed` / `PassivePeerServer`)
-- **Symptom:** Running two `main.py seed` nodes without linking them splits a 6-peer cluster into disconnected Kademlia islands (e.g., 4 peers in one routing table and 2 in the other). Active nodes bootstrapped with both seeds still hit `Insufficient passive peers available: need 6 ... found 4` during `StoreCheckpoint`, because Client-Mode active nodes (`role="active", port=0`) do not enter or bridge passive K-buckets.
-- **Root Cause:** `main.py seed` does not accept `--seeds`, and `PassivePeerServer.start()` only bootstraps configured seeds once on startup without retrying if other seeds come up later.
-
-### 6. [Open] Aggressive `grpc.min_reconnect_backoff_ms = 200` on Wi-Fi LAN (`src/rs_p2p/config.py`)
-- **Symptom:** Cross-laptop TCP handshakes over Wi-Fi (> 200 ms first RTT / ARP wake) can prematurely fail with `connect() timed out`.
-- **Root Cause:** In gRPC C-core, `grpc.min_reconnect_backoff_ms` sets `MIN_CONNECT_TIMEOUT` (normally `20000` ms), bounding how long gRPC waits for a single TCP `connect()` before aborting it.
+## Bug Fixes Retained in the `py-libp2p` Architecture
+- **Fast `k`-of-`n` Early Termination:** `P2PNode.rpc_call_first_k()` opens a Trio nursery for candidate `GetChunk` RPCs and cancels remaining tasks immediately once `k` SHA-256-verified shards arrive.
+- **Concurrency & Atomic Disk Writes:** Protected handlers and state with `RLock`, made `DiskStorage.write_chunk` and JSON persistence atomic via `NamedTemporaryFile` + `os.replace`, and enforced strict `Manifest` validation in `StorageManifestValidator`.
 
 ---
 
 ## Future Enhancements
 - **Optional Async `StoreCheckpoint` Mode:** Return immediately after staging raw activation payload on the passive relay while dispersing chunks asynchronously (for ultra-low-latency GPU pipelines that can trade synchronous durability confirmation).
 - **Automated Chunk Auto-Healing:** Background scrubbing loop on passive peers to detect missing/corrupt peer chunks and reconstruct/re-replicate degraded checkpoints.
-- **Transport Security:** Optional TLS/mTLS gRPC credentials and node identity verification for untrusted WAN deployments.
+- **Optional At-Rest Shard Encryption:** Per-session client-side AEAD encryption of `activation_payload` before `StoreCheckpoint` so volunteer passive disks never hold plaintext activation bytes (complementing `libp2p-tls` in-transit encryption).

@@ -64,3 +64,17 @@ This document records the architectural and engineering decisions made for the d
   - Awaited `server.stop(grace).wait(...)` and checked `add_insecure_port` return value on `PassivePeerServer` to eliminate port-rebind races during fast restarts.
   - Fixed `receive_backup` early termination by calling `executor.shutdown(wait=False, cancel_futures=True)` instead of blocking inside a `with ThreadPoolExecutor` context manager.
   - Added `RLock` concurrency guards in `RoutingTable` / `KademliaNode` / gRPC stub pools and atomic `NamedTemporaryFile` + `os.replace` writes in `DiskStorage`.
+
+---
+
+## ADR-7: Migration to `py-libp2p` (`libp2p-tls`, Native `KadDHT`, Circuit Relay v2 + DCUtR, `RpcFrame`)
+- **Decision:** Replace gRPC and the custom UDP/gRPC Kademlia prototype with **`py-libp2p`** (`libp2p>=0.8.0`):
+  - **Transport & Mutual Auth:** Run `/opengp/storage/1.0.0` over multiplexed `py-libp2p` streams secured by **`libp2p-tls` (`/tls/1.0.0`)**, binding self-signed X.509 handshake certificates to persistent 32-byte Ed25519 `PeerID`s stored at `<storage_dir>/peer.key` (mode `0600`), plus optional private-network `--psk`.
+  - **Framed Protobuf Streams (`src/rs_p2p/p2p/framing.py`):** Frame existing `proto/storage.proto` messages inside `[4-byte !I big-endian length][RpcFrame]` (`64 MiB` max payload), bridged to multi-threaded callers through a dedicated `trio` daemon thread (`TrioLoopRunner` using `trio.from_thread.run` / `trio.to_thread.run_sync`).
+  - **Native `KadDHT` with Client Isolation (`src/rs_p2p/p2p/node.py`, `dht_validator.py`):** `PassivePeerServer` runs `KadDHT` in `DHTMode.SERVER` with `StorageManifestValidator` (validating `/storage_index/` manifests and selecting freshest timestamps) and an `_install_client_isolation_guard()` wrapper rejecting non-passive `DHTMode.CLIENT` peers from routing tables. `ActiveNodeClient` runs in `DHTMode.CLIENT` with `listen_port=-1`.
+  - **High-Limit Circuit Relay v2, DCUtR & AutoNAT:** `P2PRelayServer` (`main.py relay`) and passive peers configure `RelayLimits` (`duration=3600s`, `data=4 GiB`, `max_reservations=128`, `max_circuit_conns=256`, `reservation_ttl=3600s`) instead of `py-libp2p`'s `128 KiB` / `4`-reservation defaults so multi-MB tensor checkpoints traverse relays end-to-end under `libp2p-tls`. Direct TCP `listen_addrs` are always attempted before `/p2p-circuit` fallback.
+  - **Localhost/LAN Bucket Capacity & Fast-Path Discovery:** Explicitly set `max_peers_per_subnet=0` in `KadDHT` so localhost test clusters and multi-node LAN hosts (>2 peers per `/24`) populate routing tables cleanly, persist multiaddrs in `known_peers.json`, and add `known_storage_peer_addrs()` so `StoreCheckpoint` and candidate selection avoid redundant 10s DHT random walks when healthy peers are already connected.
+- **Rationale:**
+  - Enables cross-NAT peer participation and CA-less mutual TLS 1.3 without PyTorch or an external `p2pd` Go sidecar daemon (`hivemind`).
+  - Resolves `TODO #5` (multi-seed split-brain via `seed --seeds` + `KadDHT` routing + persisted `known_peers.json`) and `TODO #6` (`200ms` gRPC Wi-Fi connect timeout eliminated by removing gRPC completely).
+  - Keeps `RSCodec`, `ActivationSerializer`, `DiskStorage`, and `ActiveNodeClient`'s public Python SDK (`send_checkpoint_activations`, `receive_backup`, `close`) intact for zero-friction lazy integration with `opengp-active-node`.

@@ -50,7 +50,7 @@ class ActiveNodeClient:
         relay_addrs: Optional[Sequence[str]] = None,
         psk: Optional[str] = None,
         max_peers_per_subnet: int = DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
-        enable_dcutr: bool = True,
+        enable_dcutr: bool = False,
     ) -> None:
         self.client_node_id_str = client_node_id or f"active_{uuid.uuid4().hex[:8]}"
         self.seed_endpoints = [ep.strip() for ep in seed_endpoints if ep and ep.strip()]
@@ -231,6 +231,21 @@ class ActiveNodeClient:
         """Recover checkpoint activation directly from any k surviving passive peers."""
         dht_key = f"/{NS_STORAGE_INDEX}/{checkpoint_id}"
         raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+        if not raw_manifest and self.seed_endpoints:
+            reconnected = False
+            for ep in self.seed_endpoints:
+                pid = _extract_peer_id(ep)
+                if not pid or not ep.startswith("/"):
+                    continue
+                if self.p2p.has_live_connection(pid):
+                    continue
+                try:
+                    self.p2p.connect_peer(ep, add_to_dht=True, timeout=5.0)
+                    reconnected = True
+                except Exception:
+                    continue
+            if reconnected:
+                raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
         if not raw_manifest:
             raise FileNotFoundError(
                 f"Checkpoint manifest not found in DHT storage_index for id: {checkpoint_id}"
@@ -243,6 +258,12 @@ class ActiveNodeClient:
         serializer_to_use = serializer_name or manifest.get("serializer", "raw")
         chunks_info: List[Dict[str, Any]] = manifest["chunks"]
 
+        seed_addrs_by_pid: Dict[str, List[str]] = {}
+        for ep in self.seed_endpoints:
+            pid = _extract_peer_id(ep)
+            if pid and ep.startswith("/"):
+                seed_addrs_by_pid.setdefault(pid, []).append(ep)
+
         targets: List[Tuple[str, Sequence[str], bytes]] = []
         chunk_meta_by_target: List[Dict[str, Any]] = []
         for meta in chunks_info:
@@ -253,6 +274,7 @@ class ActiveNodeClient:
             ep = meta.get("endpoint")
             if ep and str(ep).startswith("/") and ep not in addrs:
                 addrs.append(str(ep))
+            addrs = list(dict.fromkeys(addrs + seed_addrs_by_pid.get(peer_id, [])))
             req_bytes = storage_pb2.GetChunkRequest(chunk_id=meta["chunk_id"]).SerializeToString()
             targets.append((peer_id, addrs, req_bytes))
             chunk_meta_by_target.append(meta)
