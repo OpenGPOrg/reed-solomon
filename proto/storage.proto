@@ -75,3 +75,12 @@ message StoreCheckpointResponse {
   string checkpoint_id = 3;
   string manifest_json = 4;
 }
+
+// Length-prefixed RPC envelope used over py-libp2p streams (/opengp/storage/1.0.0)
+message RpcFrame {
+  string method     = 1; // e.g. "StoreChunk", "GetChunk", "StoreCheckpoint", "GetHealth"
+  bytes  payload    = 2; // serialized storage_pb2 request or response bytes
+  bool   is_end     = 3; // true on unary response or final stream frame
+  string error_code = 4; // "", "UNAVAILABLE", "INVALID_ARGUMENT", "INTERNAL", "FRAME_TOO_LARGE"
+  string error      = 5;
+}

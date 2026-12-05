@@ -74,6 +74,22 @@ def main():
     restore_p.add_argument("--out", required=True, help="Path to write restored data")
     restore_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
 
+    # 6. public Circuit Relay v2 + Bootstrap daemon
+    relay_p = subparsers.add_parser("relay", help="Run a py-libp2p Circuit Relay v2 + Bootstrap node")
+    relay_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
+    relay_p.add_argument("--port", type=int, default=4001, help="TCP port to listen on")
+    relay_p.add_argument("--advertise-host", default=None, help="Public IP/hostname advertised in multiaddrs")
+    relay_p.add_argument("--dir", default=None, help="Directory to store persistent peer.key")
+    relay_p.add_argument("--max-reservations", type=int, default=128, help="Max concurrent relay reservations")
+    relay_p.add_argument("--max-circuits", type=int, default=256, help="Max concurrent circuit connections")
+    relay_p.add_argument(
+        "--max-circuit-bytes",
+        type=int,
+        default=4 * 1024 * 1024 * 1024,
+        help="Max bytes transferred per circuit",
+    )
+    relay_p.add_argument("--psk", default=None, help="Optional private network PSK")
+
     args = parser.parse_args()
 
     if args.command == "p2p-demo":
@@ -138,6 +154,41 @@ def main():
         print(f"✓ Checkpoint restored to: {out_path}")
         print(f"  Metadata: {meta}")
         client.close()
+    elif args.command == "relay":
+        import time
+        from libp2p.relay.circuit_v2.resources import RelayLimits
+        from rs_p2p.config import (
+            DEFAULT_RELAY_MAX_DURATION_SEC,
+            DEFAULT_RELAY_RESERVATION_TTL_SEC,
+            VOLUNTEER_STORAGE_DIR,
+        )
+        from rs_p2p.p2p import P2PRelayServer
+
+        relay_dir = Path(args.dir) if args.dir else (VOLUNTEER_STORAGE_DIR / "relay")
+        limits = RelayLimits(
+            duration=DEFAULT_RELAY_MAX_DURATION_SEC,
+            data=int(args.max_circuit_bytes),
+            max_circuit_conns=int(args.max_circuits),
+            max_reservations=int(args.max_reservations),
+            reservation_ttl=DEFAULT_RELAY_RESERVATION_TTL_SEC,
+        )
+        relay = P2PRelayServer(
+            listen_host=args.host,
+            listen_port=args.port,
+            advertise_host=args.advertise_host,
+            key_path=relay_dir / "peer.key",
+            relay_limits=limits,
+            psk=args.psk,
+        )
+        relay.start()
+        print(f"Circuit Relay v2 node running (PeerID: {relay.peer_id})")
+        for addr in relay.listen_addrs:
+            print(f"  - {addr}")
+        try:
+            while relay.is_running:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            relay.stop()
     else:
         parser.print_help()
 

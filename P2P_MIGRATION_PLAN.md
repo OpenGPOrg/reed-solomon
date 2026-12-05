@@ -66,7 +66,7 @@ Moving `rs_p2p` onto `py-libp2p` brings NAT traversal and mutual TLS 1.3 to volu
 | Phase | Status | Notes |
 | :--- | :--- | :--- |
 | **Phase 0** — Plan, Dependencies, Stubs & API Probe | `DONE` | Plan docs created, `libp2p==0.8.3` + `protobuf==6.33.6` installed, stubs regenerated, 3/3 test suites & TLS 1.3 Trio-thread probe passed |
-| **Phase 1** — `src/rs_p2p/p2p/` Core `py-libp2p` Transport | `PENDING` | — |
+| **Phase 1** — `src/rs_p2p/p2p/` Core `py-libp2p` Transport | `DONE` | Built `identity.py`, `framing.py`, `trio_runner.py`, `dht_validator.py`, `node.py`, `main.py relay`; `test_p2p_transport.py` (4/4), all 3 existing `rs_p2p` suites, and `opengp-active-node` 22/22 `pytest` pass |
 | **Phase 2** — `StorageServicer`, `PassivePeerServer` & `ActiveNodeClient` Migration | `PENDING` | — |
 | **Phase 5** — Cross-Repo M4 Chaos Verification & Docs Sync | `PENDING` | — |
 
