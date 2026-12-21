@@ -1099,9 +1099,14 @@ class P2PNode:
         self._runner.run(_put, timeout=timeout)
 
     def dht_get_value(
-        self, key: str, quorum: int = 0, timeout: float = 15.0
+        self, key: str, quorum: int = 1, timeout: float = 15.0
     ) -> Optional[bytes]:
-        """Retrieve a namespaced record from KadDHT."""
+        """Retrieve a namespaced record from KadDHT.
+
+        Defaults to quorum=1 so KadDHT.get_value() returns and cancels
+        outstanding dials to blackholed/offline peers as soon as a valid
+        record is received.
+        """
         if self._dht is None:
             raise RuntimeError("KadDHT is disabled on this P2PNode")
 
