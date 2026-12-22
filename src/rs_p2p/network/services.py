@@ -12,7 +12,15 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
-from ..config import DEFAULT_K, DEFAULT_M, NS_STORAGE_INDEX, P2P_STORAGE_PROTOCOL
+from ..config import (
+    DEFAULT_DELETE_CHUNK_TIMEOUT_SEC,
+    DEFAULT_DHT_TIMEOUT_SEC,
+    DEFAULT_K,
+    DEFAULT_M,
+    DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
+    NS_STORAGE_INDEX,
+    P2P_STORAGE_PROTOCOL,
+)
 from ..core.codec import RSCodec
 from ..p2p import P2PNode, make_dht_target_key
 from ..proto import storage_pb2
@@ -32,9 +40,15 @@ class StorageServicer:
         self,
         storage: DiskStorage,
         p2p_node: Optional[P2PNode] = None,
+        chunk_timeout: float = DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
+        dht_timeout: float = DEFAULT_DHT_TIMEOUT_SEC,
+        delete_timeout: float = DEFAULT_DELETE_CHUNK_TIMEOUT_SEC,
     ) -> None:
         self.storage = storage
         self.p2p_node = p2p_node
+        self.chunk_timeout = float(chunk_timeout)
+        self.dht_timeout = float(dht_timeout)
+        self.delete_timeout = float(delete_timeout)
 
     def register_handlers(self, p2p_node: P2PNode) -> None:
         """Bind all StorageService protobuf handlers onto p2p_node."""
@@ -210,7 +224,7 @@ class StorageServicer:
             try:
                 req = storage_pb2.DeleteChunkRequest(chunk_id=chunk_id).SerializeToString()
                 self.p2p_node.rpc_call(
-                    peer_id, "DeleteChunk", req, target_addrs=addrs, timeout=3.0
+                    peer_id, "DeleteChunk", req, target_addrs=addrs, timeout=self.delete_timeout
                 )
             except Exception:
                 pass
@@ -338,7 +352,7 @@ class StorageServicer:
                         "StoreChunk",
                         req.SerializeToString(),
                         target_addrs=cand_addrs,
-                        timeout=10.0,
+                        timeout=self.chunk_timeout,
                     )
                     resp = storage_pb2.StoreChunkResponse.FromString(raw_resp)
                     if resp.success:
@@ -426,7 +440,7 @@ class StorageServicer:
             self.p2p_node.dht_put_value(
                 dht_key,
                 json.dumps(manifest).encode("utf-8"),
-                timeout=15.0,
+                timeout=self.dht_timeout,
             )
         except Exception as exc:
             self._rollback_chunks(chunk0_id, remote_uploads)

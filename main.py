@@ -63,6 +63,12 @@ def main():
     seed_p.add_argument("--relays", nargs="*", default=[], help="Optional Circuit Relay v2 multiaddrs")
     seed_p.add_argument("--psk", default=None, help="Optional private network PSK")
     seed_p.add_argument("--dir", default=None, help="Directory to store chunks, peer.key & DHT state")
+    seed_p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Override RPC/DHT timeout in seconds (default: RS_P2P_* env or config defaults)",
+    )
 
     # 3. passive peer daemon
     peer_p = subparsers.add_parser("peer", help="Run a passive volunteer storage daemon")
@@ -74,6 +80,12 @@ def main():
     peer_p.add_argument("--relays", nargs="*", default=[], help="Circuit Relay v2 multiaddrs")
     peer_p.add_argument("--psk", default=None, help="Optional private network PSK")
     peer_p.add_argument("--dir", default=None, help="Directory to store chunks, peer.key & DHT state")
+    peer_p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Override RPC/DHT timeout in seconds (default: RS_P2P_* env or config defaults)",
+    )
 
     # 4. store activation
     store_p = subparsers.add_parser("store-activation", help="Store checkpoint activation via py-libp2p")
@@ -85,6 +97,12 @@ def main():
     store_p.add_argument("-k", type=int, default=DEFAULT_K, help="Data chunks (k)")
     store_p.add_argument("-m", type=int, default=DEFAULT_M, help="Parity chunks (m)")
     store_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
+    store_p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Override store RPC/DHT timeout in seconds (default: RS_P2P_* env or config defaults)",
+    )
 
     # 5. restore activation
     restore_p = subparsers.add_parser("restore-activation", help="Restore checkpoint activation via py-libp2p")
@@ -94,6 +112,12 @@ def main():
     restore_p.add_argument("--psk", default=None, help="Optional private network PSK")
     restore_p.add_argument("--out", required=True, help="Path to write restored data")
     restore_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
+    restore_p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Override restore/chunk/DHT timeout in seconds (default: RS_P2P_* env or config defaults)",
+    )
 
     # 6. public Circuit Relay v2 + Bootstrap daemon
     relay_p = subparsers.add_parser("relay", help="Run a py-libp2p Circuit Relay v2 + Bootstrap node")
@@ -116,6 +140,11 @@ def main():
     if args.command == "p2p-demo":
         run_p2p_demo()
     elif args.command == "seed":
+        timeout_kwargs = (
+            {"rpc_timeout": args.timeout, "dht_timeout": args.timeout}
+            if args.timeout is not None
+            else {}
+        )
         server = PassivePeerServer(
             node_id_str=args.node_id,
             host=args.host,
@@ -124,6 +153,7 @@ def main():
             advertise_host=args.advertise_host,
             relay_addrs=args.relays,
             psk=args.psk,
+            **timeout_kwargs,
         )
         server.start(seed_endpoints=args.seeds, relay_addrs=args.relays)
         _print_peer_endpoints("KadDHT Bootstrap Seed", server)
@@ -132,6 +162,11 @@ def main():
         except KeyboardInterrupt:
             server.stop()
     elif args.command == "peer":
+        timeout_kwargs = (
+            {"rpc_timeout": args.timeout, "dht_timeout": args.timeout}
+            if args.timeout is not None
+            else {}
+        )
         server = PassivePeerServer(
             node_id_str=args.node_id,
             host=args.host,
@@ -140,6 +175,7 @@ def main():
             advertise_host=args.advertise_host,
             relay_addrs=args.relays,
             psk=args.psk,
+            **timeout_kwargs,
         )
         server.start(seed_endpoints=args.seeds, relay_addrs=args.relays)
         _print_peer_endpoints("Volunteer Peer", server)
@@ -156,10 +192,16 @@ def main():
             print("Error: --seeds is required (pass one or more passive peer multiaddrs)")
             sys.exit(1)
         data = file_path.read_bytes()
+        timeout_kwargs = (
+            {"rpc_timeout": args.timeout, "dht_timeout": args.timeout}
+            if args.timeout is not None
+            else {}
+        )
         client = ActiveNodeClient(
             seed_endpoints=args.seeds,
             relay_addrs=args.relays,
             psk=args.psk,
+            **timeout_kwargs,
         )
         try:
             manifest = client.send_checkpoint_activations(
@@ -183,10 +225,20 @@ def main():
         if not args.seeds:
             print("Error: --seeds is required (pass one or more passive peer multiaddrs)")
             sys.exit(1)
+        timeout_kwargs = (
+            {
+                "restore_timeout": args.timeout,
+                "chunk_timeout": args.timeout,
+                "dht_timeout": args.timeout,
+            }
+            if args.timeout is not None
+            else {}
+        )
         client = ActiveNodeClient(
             seed_endpoints=args.seeds,
             relay_addrs=args.relays,
             psk=args.psk,
+            **timeout_kwargs,
         )
         try:
             payload, meta = client.receive_backup(

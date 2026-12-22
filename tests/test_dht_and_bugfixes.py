@@ -655,6 +655,154 @@ def test_ipv6_passive_cluster_active_client_and_relay() -> None:
     print("✓ test_ipv6_passive_cluster_active_client_and_relay passed")
 
 
+def test_all_nat_relayed_port_neg1_cluster_and_psk() -> None:
+    from rs_p2p.proto import storage_pb2
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="rs_all_nat_psk_"))
+    relay = None
+    peers = []
+    client = None
+    restorer = None
+    test_psk = "0123456789abcdef" * 4  # 32-byte (64-hex-char) swarm PSK
+    try:
+        k, m = 4, 2
+        relay = P2PRelayServer(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            relay_limits=default_relay_limits(),
+            psk=test_psk,
+            enable_dht=False,
+        )
+        relay.start()
+
+        # Spin up 6 passive peers ALL with port=-1 (zero direct TCP sockets anywhere)
+        seed_circuit = ""
+        for i in range(k + m):
+            p = PassivePeerServer(
+                f"nat_neg1_{i}",
+                host="0.0.0.0",
+                port=-1,
+                storage_dir=temp_dir / f"nat_neg1_{i}",
+                relay_addrs=[relay.primary_addr],
+                psk=test_psk,
+                enable_dcutr=False,
+                rpc_timeout=35.0,
+                dht_timeout=22.0,
+                startup_timeout=28.0,
+            )
+            assert p.rpc_timeout == 35.0 and p.storage_servicer.chunk_timeout == 35.0
+            assert p.dht_timeout == 22.0 and p.storage_servicer.dht_timeout == 22.0
+            assert p.startup_timeout == 28.0
+            p.start(
+                seed_endpoints=[seed_circuit] if i > 0 else [],
+                relay_addrs=[relay.primary_addr],
+            )
+            assert p.listen_addrs == [], f"Expected no direct listen addrs on {p.node_id_str}"
+            assert p.relayed_addrs and "/p2p-circuit/p2p/" in p.relayed_addrs[0]
+            if i == 0:
+                seed_circuit = p.relayed_addrs[0]
+            peers.append(p)
+
+        # Wait well past Identify completion and verify /p2p-circuit addrs were NOT wiped
+        time.sleep(0.5)
+        assert peers[0].p2p is not None
+        for i in range(1, k + m):
+            p0_addrs = peers[0].p2p.get_peer_addrs(peers[i].peer_id)
+            assert p0_addrs, f"Seed peerstore wiped addrs for NAT peer {i}"
+            assert any("/p2p-circuit/p2p/" in a for a in p0_addrs), (
+                f"Expected /p2p-circuit addr for NAT peer {i}, got {p0_addrs}"
+            )
+
+        # Multi-hop KadDHT find_peer + direct RPC over /p2p-circuit (no TCP hijack / double-PSK)
+        assert peers[1].p2p is not None
+        found_p5 = peers[1].p2p.dht_find_peer(peers[5].peer_id)
+        assert any("/p2p-circuit/p2p/" in a for a in found_p5), (
+            f"KadDHT find_peer missed /p2p-circuit addr for peer 5: {found_p5}"
+        )
+        health_raw = peers[1].p2p.rpc_call(
+            peers[5].peer_id,
+            "GetHealth",
+            storage_pb2.HealthRequest().SerializeToString(),
+            timeout=20.0,
+        )
+        health = storage_pb2.HealthResponse.FromString(health_raw)
+        assert health.node_id == "nat_neg1_5" and health.status == "healthy"
+
+        # ActiveNodeClient must propagate custom timeouts and NOT reserve a relay slot
+        client = ActiveNodeClient(
+            seed_endpoints=[seed_circuit],
+            relay_addrs=[relay.primary_addr],
+            psk=test_psk,
+            client_node_id="nat_client_psk",
+            enable_dcutr=False,
+            rpc_timeout=45.0,
+            restore_timeout=30.0,
+            chunk_timeout=20.0,
+            dht_timeout=18.0,
+        )
+        assert client.rpc_timeout == 45.0
+        assert client.restore_timeout == 30.0
+        assert client.chunk_timeout == 20.0
+        assert client.dht_timeout == 18.0
+        assert client.p2p.relayed_addrs == [], (
+            f"Outbound-only ActiveNodeClient unexpectedly reserved relay slot: {client.p2p.relayed_addrs}"
+        )
+
+        payload = b"ALL_NAT_PORT_NEG1_PSK_RELAYED_" * 512
+        manifest = client.send_checkpoint_activations(
+            activation_payload=payload,
+            checkpoint_id="chk_all_nat_psk",
+            k=k,
+            m=m,
+            serializer_name="raw",
+        )
+        assert len(manifest["chunks"]) == k + m
+        assert len({c["peer_id"] for c in manifest["chunks"]}) == k + m
+        for chk in manifest["chunks"]:
+            assert "/p2p-circuit/p2p/" in chk["endpoint"], f"Bad endpoint: {chk}"
+            assert not chk["endpoint"].startswith("/p2p/"), f"Bare circuit endpoint: {chk}"
+            assert "/p2p/" in chk["endpoint"].split("/p2p-circuit", 1)[0], (
+                f"Malformed circuit endpoint missing relay peer id: {chk}"
+            )
+            assert chk["addrs"], f"Empty addrs in chunk manifest: {chk}"
+            assert "/p2p-circuit/p2p/" in chk["addrs"][0], f"Bad first addr: {chk}"
+            assert not chk["addrs"][0].startswith("/p2p/"), f"Bare first circuit addr: {chk}"
+            assert "/p2p/" in chk["addrs"][0].split("/p2p-circuit", 1)[0], (
+                f"Malformed circuit addr missing relay peer id: {chk}"
+            )
+
+        # Kill m=2 NATted peers (including the NATted seed peer 0)
+        peers[0].stop()
+        peers[1].stop()
+        time.sleep(0.2)
+
+        restorer = ActiveNodeClient(
+            seed_endpoints=[peers[2].relayed_addrs[0]],
+            relay_addrs=[relay.primary_addr],
+            psk=test_psk,
+            client_node_id="nat_restorer_psk",
+            enable_dcutr=False,
+        )
+        restored, _ = restorer.receive_backup("chk_all_nat_psk", serializer_name="raw")
+        assert restored == payload
+    finally:
+        if client is not None:
+            client.close()
+        if restorer is not None:
+            restorer.close()
+        for p in peers:
+            p.stop()
+        if relay is not None:
+            relay.stop()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    alive_p2p = [
+        t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("p2p-")
+    ]
+    assert not alive_p2p, f"Dangling p2p Trio threads after shutdown: {alive_p2p}"
+    print("✓ test_all_nat_relayed_port_neg1_cluster_and_psk passed")
+
+
 if __name__ == "__main__":
     test_atomic_disk_storage()
     test_active_client_does_not_pollute_routing_table()
@@ -663,4 +811,5 @@ if __name__ == "__main__":
     test_large_payload_exceeding_4mb_and_fast_early_restore()
     test_relayed_passive_peer_store_and_restore()
     test_ipv6_passive_cluster_active_client_and_relay()
+    test_all_nat_relayed_port_neg1_cluster_and_psk()
     print("\nAll py-libp2p KadDHT, NAT Relay, and passive-RAID tests passed!")

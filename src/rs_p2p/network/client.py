@@ -13,9 +13,15 @@ import uuid
 import multiaddr
 
 from ..config import (
+    DEFAULT_CONNECT_TIMEOUT_SEC,
     DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
+    DEFAULT_DHT_TIMEOUT_SEC,
+    DEFAULT_GET_CHUNK_TIMEOUT_SEC,
     DEFAULT_K,
     DEFAULT_M,
+    DEFAULT_RESTORE_TIMEOUT_SEC,
+    DEFAULT_STARTUP_TIMEOUT_SEC,
+    DEFAULT_STORE_CHECKPOINT_TIMEOUT_SEC,
     NS_STORAGE_INDEX,
     P2P_STORAGE_PROTOCOL,
 )
@@ -57,8 +63,20 @@ class ActiveNodeClient:
         psk: Optional[str] = None,
         max_peers_per_subnet: int = DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
         enable_dcutr: bool = False,
+        rpc_timeout: float = DEFAULT_STORE_CHECKPOINT_TIMEOUT_SEC,
+        chunk_timeout: float = DEFAULT_GET_CHUNK_TIMEOUT_SEC,
+        restore_timeout: float = DEFAULT_RESTORE_TIMEOUT_SEC,
+        dht_timeout: float = DEFAULT_DHT_TIMEOUT_SEC,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SEC,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SEC,
     ) -> None:
         self.client_node_id_str = client_node_id or f"active_{uuid.uuid4().hex[:8]}"
+        self.rpc_timeout = float(rpc_timeout)
+        self.chunk_timeout = float(chunk_timeout)
+        self.restore_timeout = float(restore_timeout)
+        self.dht_timeout = float(dht_timeout)
+        self.connect_timeout = float(connect_timeout)
+        self.startup_timeout = float(startup_timeout)
         self.seed_endpoints = [
             normalize_multiaddr(ep, require_peer_id=True)
             for ep in seed_endpoints
@@ -81,13 +99,13 @@ class ActiveNodeClient:
                 enable_dht=True,
                 dht_max_peers_per_subnet=max_peers_per_subnet,
                 enable_relay_hop=False,
-                enable_relay_client=True,
+                enable_relay_client=False,  # Outbound-only client dials /p2p-circuit without reserving inbound relay slots
                 enable_dcutr=enable_dcutr,
                 enable_autonat=False,
                 enable_rpc_server=False,
             )
         )
-        self.p2p.start()
+        self.p2p.start(startup_timeout=self.startup_timeout)
 
     def close(self) -> None:
         self.p2p.stop()
@@ -128,7 +146,9 @@ class ActiveNodeClient:
         if force_dht_discovery or len(known_map) < 2:
             random_key = make_dht_target_key(secrets.token_bytes(32))
             try:
-                discovered = self.p2p.dht_find_closest_peers(random_key, count=20, timeout=10.0)
+                discovered = self.p2p.dht_find_closest_peers(
+                    random_key, count=20, timeout=self.dht_timeout
+                )
             except Exception:
                 discovered = []
 
@@ -159,10 +179,12 @@ class ActiveNodeClient:
         serializer_name: str = "tensor",
         metadata: Optional[Dict[str, Any]] = None,
         prefer_passive_node: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Serialize activation locally and offload RS encoding + RAID dispersal to a passive peer."""
         if k < 1 or m < 1 or k + m > 256:
             raise ValueError(f"Invalid RS parameters k={k}, m={m}")
+        rpc_timeout = self.rpc_timeout if timeout is None else float(timeout)
 
         chk_id = checkpoint_id or f"chk_{uuid.uuid4().hex[:12]}"
         serializer = get_serializer(serializer_name)
@@ -205,7 +227,7 @@ class ActiveNodeClient:
                         "StoreCheckpoint",
                         req_bytes,
                         target_addrs=addrs,
-                        timeout=30.0,
+                        timeout=rpc_timeout,
                     )
                     resp = storage_pb2.StoreCheckpointResponse.FromString(raw_resp)
                     if resp.success:
@@ -243,11 +265,15 @@ class ActiveNodeClient:
         self,
         checkpoint_id: str,
         serializer_name: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """Recover checkpoint activation directly from any k surviving passive peers."""
+        overall_timeout = self.restore_timeout if timeout is None else float(timeout)
+        per_call_timeout = min(self.chunk_timeout, overall_timeout)
+        dht_timeout = self.dht_timeout if timeout is None else min(self.dht_timeout, overall_timeout)
         dht_key = f"/{NS_STORAGE_INDEX}/{checkpoint_id}"
         try:
-            raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+            raw_manifest = self.p2p.dht_get_value(dht_key, timeout=dht_timeout)
         except TimeoutError as exc:
             logger.warning("Initial DHT lookup timed out for [%s]: %s", checkpoint_id, exc)
             raw_manifest = None
@@ -260,13 +286,13 @@ class ActiveNodeClient:
                 if self.p2p.has_live_connection(pid):
                     continue
                 try:
-                    self.p2p.connect_peer(ep, add_to_dht=True, timeout=5.0)
+                    self.p2p.connect_peer(ep, add_to_dht=True, timeout=self.connect_timeout)
                     reconnected = True
                 except Exception:
                     continue
             if reconnected:
                 try:
-                    raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+                    raw_manifest = self.p2p.dht_get_value(dht_key, timeout=dht_timeout)
                 except TimeoutError as exc:
                     logger.warning("Retry DHT lookup timed out for [%s]: %s", checkpoint_id, exc)
                     raw_manifest = None
@@ -361,8 +387,8 @@ class ActiveNodeClient:
             method="GetChunk",
             k=k,
             validate_fn=_validate_chunk,
-            per_call_timeout=10.0,
-            overall_timeout=15.0,
+            per_call_timeout=per_call_timeout,
+            overall_timeout=overall_timeout,
         )
 
         if len(shards) < k:

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 import libp2p
 from libp2p.host.autonat.autonat import AutoNATService
 from libp2p.kad_dht.kad_dht import DHTMode, KadDHT
+from libp2p.network.exceptions import SwarmException
 from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import PeerInfo, info_from_p2p_addr
 from libp2p.relay.circuit_v2.config import RelayConfig, RelayRole
@@ -24,18 +25,25 @@ from libp2p.relay.circuit_v2.dcutr import DCUtRProtocol
 from libp2p.relay.circuit_v2.protocol import CircuitV2Protocol, PROTOCOL_ID as HOP_PROTOCOL_ID
 from libp2p.relay.circuit_v2.resources import RelayLimits
 from libp2p.relay.circuit_v2.transport import CircuitV2Transport
+from libp2p.security.pnet.protector import new_protected_conn
+from libp2p.security.pnet.psk_conn import PskConn
 from libp2p.security.tls.transport import PROTOCOL_ID as TLS_PROTOCOL_ID, TLSTransport
 from libp2p.tools.anyio_service import background_trio_service
 import multiaddr
 import trio
 
 from ..config import (
+    DEFAULT_CONNECT_TIMEOUT_SEC,
     DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
+    DEFAULT_DHT_TIMEOUT_SEC,
+    DEFAULT_GET_CHUNK_TIMEOUT_SEC,
     DEFAULT_RELAY_MAX_CIRCUIT_BYTES,
     DEFAULT_RELAY_MAX_CIRCUIT_CONNS,
     DEFAULT_RELAY_MAX_DURATION_SEC,
     DEFAULT_RELAY_MAX_RESERVATIONS,
     DEFAULT_RELAY_RESERVATION_TTL_SEC,
+    DEFAULT_STARTUP_TIMEOUT_SEC,
+    DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
     P2P_DHT_PROTOCOL_PREFIX,
     P2P_MAX_FRAME_BYTES,
     P2P_STORAGE_PROTOCOL,
@@ -55,6 +63,47 @@ R = TypeVar("R")
 def _is_wildcard_multiaddr(addr: str) -> bool:
     """Return True for unroutable wildcard bind multiaddrs (0.0.0.0 or ::)."""
     return "/ip4/0.0.0.0/" in addr or "/ip6/::/" in addr
+
+
+def _is_valid_circuit_multiaddr(addr: str) -> bool:
+    """Return True for /p2p-circuit multiaddrs whose relay prefix includes /p2p/<relay_id>."""
+    cleaned = (addr or "").strip()
+    if "/p2p-circuit" not in cleaned:
+        return False
+    prefix = cleaned.split("/p2p-circuit", 1)[0]
+    return "/p2p/" in prefix
+
+
+def _is_full_circuit_multiaddr(addr: str) -> bool:
+    """Return True for valid /p2p-circuit multiaddrs with a concrete relay transport prefix."""
+    cleaned = (addr or "").strip()
+    if not _is_valid_circuit_multiaddr(cleaned):
+        return False
+    prefix = cleaned.split("/p2p-circuit", 1)[0]
+    return not prefix.startswith("/p2p/")
+
+
+def _order_multiaddrs(addrs: Sequence[str]) -> List[str]:
+    """Deduplicate multiaddrs ordered: direct -> full circuit -> bare /p2p/<relay>/p2p-circuit."""
+    direct: List[str] = []
+    full_circuit: List[str] = []
+    bare_circuit: List[str] = []
+    seen: set[str] = set()
+    for raw in addrs:
+        cleaned = (raw or "").strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        if "/p2p-circuit" in cleaned:
+            if not _is_valid_circuit_multiaddr(cleaned):
+                continue
+            if _is_full_circuit_multiaddr(cleaned):
+                full_circuit.append(cleaned)
+            else:
+                bare_circuit.append(cleaned)
+        else:
+            direct.append(cleaned)
+    return direct + full_circuit + bare_circuit
 
 
 def _openssl_version_banner(lib: ctypes.CDLL) -> str:
@@ -354,6 +403,7 @@ class P2PNode:
         self._nursery: Optional[trio.Nursery] = None
 
         self._peer_id: str = ""
+        self._bound_tcp_port: int = 0
         self._listen_addrs: List[str] = []
         self._relayed_addrs: List[str] = []
 
@@ -452,7 +502,7 @@ class P2PNode:
                     return int(val)
             except Exception:
                 continue
-        return 0
+        return self._bound_tcp_port
 
     def register_rpc_handler(self, method: str, handler: RpcHandler) -> None:
         with self._handlers_lock:
@@ -527,7 +577,239 @@ class P2PNode:
         return _addrs_factory
 
     def _compute_advertised_listen_addrs(self, host: Any) -> List[str]:
-        return [str(a) for a in host.get_addrs()]
+        return [str(a) for a in host.get_addrs() if "/p2p-circuit" not in str(a)]
+
+    def _install_relayed_addrs_hook(self, host: Any) -> None:
+        """Append self._relayed_addrs after BasicHost.get_addrs() so circuit addrs stay intact.
+
+        BasicHost.get_addrs() decapsulates the first /p2p/<peer_id> segment, which would
+        corrupt /p2p/<relay_id>/p2p-circuit multiaddrs if returned from addrs_factory.
+        Wrapping host.get_addrs keeps /p2p-circuit intact in Identify, Signed Peer Records,
+        and KadDHT, and strips wildcard 0.0.0.0 / :: addrs whenever any routable addr exists.
+        """
+        orig_get_addrs = host.get_addrs
+
+        def _relayed_get_addrs() -> List[multiaddr.Multiaddr]:
+            raw = list(orig_get_addrs() or [])
+            relayed_snapshot = list(self._relayed_addrs)
+            combined: List[multiaddr.Multiaddr] = []
+            seen: set[str] = set()
+            for ma in raw:
+                s = str(ma)
+                if s and s not in seen:
+                    seen.add(s)
+                    combined.append(ma)
+            for r_str in relayed_snapshot:
+                r_clean = (r_str or "").strip()
+                if not r_clean or r_clean in seen:
+                    continue
+                try:
+                    r_ma = multiaddr.Multiaddr(r_clean)
+                except Exception:
+                    continue
+                seen.add(r_clean)
+                combined.append(r_ma)
+            non_wild = [ma for ma in combined if not _is_wildcard_multiaddr(str(ma))]
+            return non_wild if non_wild else combined
+
+        host.get_addrs = _relayed_get_addrs  # type: ignore[method-assign]
+
+    def _install_circuit_swarm_dial_hook(
+        self, host: Any, circuit_transport: CircuitV2Transport
+    ) -> None:
+        """Patch py-libp2p 0.8.3 Swarm hooks for /p2p-circuit dialing and PSK symmetry.
+
+        Fixes:
+        1. Outbound relayed connections bypass new_protected_conn in upgrade_outbound_raw_conn.
+        2. dial_addr_as_responder double-wraps PskConn before calling upgrade_inbound_raw_conn.
+        3. TCP.can_dial() returns True for /p2p-circuit in _dial_addr_single_attempt.
+        4. Swarm.dial_peer() unconditionally strips /p2p-circuit addrs before dialing.
+        """
+        swarm = host.get_network()
+        orig_upgrade_outbound = swarm.upgrade_outbound_raw_conn
+        orig_upgrade_inbound = swarm.upgrade_inbound_raw_conn
+        orig_dial_single = swarm._dial_addr_single_attempt
+        orig_dial_peer = swarm.dial_peer
+        circuit_ongoing: Dict[ID, trio.Event] = {}
+
+        async def _psk_safe_upgrade_outbound(
+            raw_conn: Any,
+            peer_id: ID,
+            pre_scope: Any = None,
+            remote_maddr: str | None = None,
+        ) -> Any:
+            orig_raw = raw_conn
+            if swarm.psk is not None and not isinstance(raw_conn, PskConn):
+                raw_conn = new_protected_conn(raw_conn, swarm.psk)
+            swarm_conn = await orig_upgrade_outbound(
+                raw_conn,
+                peer_id,
+                pre_scope=pre_scope,
+                remote_maddr=remote_maddr,
+            )
+            if (
+                raw_conn is not orig_raw
+                and hasattr(orig_raw, "get_transport_addresses")
+                and hasattr(orig_raw, "get_connection_type")
+                and hasattr(swarm_conn, "set_transport_info")
+            ):
+                try:
+                    addrs = orig_raw.get_transport_addresses()
+                    if addrs:
+                        swarm_conn.set_transport_info(
+                            addrs, orig_raw.get_connection_type()
+                        )
+                except Exception:
+                    pass
+            return swarm_conn
+
+        async def _psk_safe_upgrade_inbound(
+            raw_conn: Any, maddr: multiaddr.Multiaddr
+        ) -> Any:
+            if (
+                swarm.psk is not None
+                and isinstance(raw_conn, PskConn)
+                and raw_conn.read_cipher is None
+                and raw_conn.write_cipher is None
+            ):
+                raw_conn = raw_conn._conn
+            return await orig_upgrade_inbound(raw_conn, maddr)
+
+        async def _dial_circuit_addr(
+            addr: multiaddr.Multiaddr, peer_id: ID
+        ) -> Any:
+            try:
+                relay_ma, target_id = circuit_transport.parse_circuit_ma(addr)
+            except ValueError as exc:
+                raise SwarmException(
+                    f"Invalid /p2p-circuit multiaddr {addr}: {exc}"
+                ) from exc
+            if target_id != peer_id:
+                raise SwarmException(
+                    f"Circuit multiaddr {addr} targets {target_id}, expected {peer_id}"
+                )
+            try:
+                relay_pinfo = info_from_p2p_addr(relay_ma)
+            except Exception as exc:
+                raise SwarmException(
+                    f"Invalid relay prefix {relay_ma} in {addr}: {exc}"
+                ) from exc
+            if relay_pinfo.peer_id == peer_id:
+                raise SwarmException(
+                    f"Refusing self-relayed circuit multiaddr {addr}"
+                )
+            non_empty_addrs = [a for a in relay_pinfo.addrs if str(a)]
+            relay_pinfo = PeerInfo(relay_pinfo.peer_id, non_empty_addrs)
+            if not self._has_live_connection(host, relay_pinfo.peer_id):
+                await self._purge_closed_connections_async(relay_pinfo.peer_id)
+                await host.connect(relay_pinfo)
+                await self._wait_for_identify_protocols(
+                    host, relay_pinfo.peer_id, max_wait=0.2
+                )
+            try:
+                return await circuit_transport.dial(addr)
+            except SwarmException:
+                raise
+            except Exception as exc:
+                raise SwarmException(
+                    f"Circuit relay dial to {peer_id} via {relay_pinfo.peer_id} failed: {exc}"
+                ) from exc
+
+        async def _circuit_aware_dial_single(
+            addr: multiaddr.Multiaddr,
+            peer_id: ID,
+            source: tuple[str, int] | None = None,
+        ) -> Any:
+            if circuit_transport.can_dial(addr):
+                return await _dial_circuit_addr(addr, peer_id)
+            return await orig_dial_single(addr, peer_id, source)
+
+        def _live_conns(pid: ID) -> list[Any]:
+            try:
+                conns = swarm.get_connections(pid)
+                return [c for c in conns if not getattr(c, "is_closed", False)]
+            except Exception:
+                return []
+
+        async def _circuit_aware_dial_peer(peer_id: ID) -> list[Any]:
+            neg_cache = getattr(swarm, "_negative_peer_cache", None)
+            was_neg_cached = bool(
+                neg_cache is not None and neg_cache.is_blocked(str(peer_id))
+            )
+            try:
+                return await orig_dial_peer(peer_id)
+            except SwarmException as direct_exc:
+                if was_neg_cached:
+                    raise
+                live = _live_conns(peer_id)
+                if live:
+                    return live
+                if peer_id in circuit_ongoing:
+                    await circuit_ongoing[peer_id].wait()
+                    live = _live_conns(peer_id)
+                    if live:
+                        return live
+                    if neg_cache is not None and neg_cache.is_blocked(str(peer_id)):
+                        raise
+                ev = trio.Event()
+                circuit_ongoing[peer_id] = ev
+                try:
+                    live = _live_conns(peer_id)
+                    if live:
+                        return live
+                    try:
+                        raw_addrs = swarm.peerstore.addrs(peer_id)
+                    except Exception:
+                        raw_addrs = []
+                    circuit_strs: List[str] = []
+                    for ma in raw_addrs:
+                        s = str(ma)
+                        if "/p2p-circuit" not in s or _is_wildcard_multiaddr(s):
+                            continue
+                        if f"/p2p/{peer_id}" not in s:
+                            s = f"{s}/p2p/{peer_id}"
+                        circuit_strs.append(s)
+                    ordered = [
+                        a
+                        for a in _order_multiaddrs(circuit_strs)
+                        if "/p2p-circuit" in a
+                    ]
+                    allowed_mas: List[multiaddr.Multiaddr] = []
+                    for addr_str in ordered:
+                        try:
+                            ma = multiaddr.Multiaddr(addr_str)
+                        except Exception:
+                            continue
+                        if await swarm.connection_gate.is_allowed(ma):
+                            allowed_mas.append(ma)
+                    if not allowed_mas:
+                        raise direct_exc
+                    last_exc: Optional[Exception] = None
+                    for ma in allowed_mas:
+                        try:
+                            conn = await _dial_circuit_addr(ma, peer_id)
+                        except Exception as exc:
+                            last_exc = exc
+                            continue
+                        dial_backoff = getattr(swarm, "dial_backoff", None)
+                        if dial_backoff is not None:
+                            dial_backoff.clear(peer_id)
+                        if neg_cache is not None:
+                            neg_cache.evict(str(peer_id))
+                        return [conn]
+                    if neg_cache is not None:
+                        neg_cache.mark_failed(str(peer_id))
+                    raise SwarmException(
+                        f"Circuit dial fallback failed for peer {peer_id}: {last_exc}"
+                    ) from last_exc
+                finally:
+                    ev.set()
+                    circuit_ongoing.pop(peer_id, None)
+
+        swarm.upgrade_outbound_raw_conn = _psk_safe_upgrade_outbound  # type: ignore[method-assign]
+        swarm.upgrade_inbound_raw_conn = _psk_safe_upgrade_inbound  # type: ignore[method-assign]
+        swarm._dial_addr_single_attempt = _circuit_aware_dial_single  # type: ignore[method-assign]
+        swarm.dial_peer = _circuit_aware_dial_peer  # type: ignore[method-assign]
 
     def _install_client_isolation_guard(self, host: Any, dht: KadDHT) -> None:
         """Ensure DHTMode.CLIENT peers never enter passive SERVER routing tables."""
@@ -683,6 +965,8 @@ class P2PNode:
         if self._circuit_transport is not None and self._circuit_transport.can_dial(ma):
             relay_ma, target_id = self._circuit_transport.parse_circuit_ma(ma)
             relay_pinfo = info_from_p2p_addr(relay_ma)
+            non_empty_addrs = [a for a in relay_pinfo.addrs if str(a)]
+            relay_pinfo = PeerInfo(relay_pinfo.peer_id, non_empty_addrs)
             if not self._has_live_connection(self._host, relay_pinfo.peer_id):
                 await self._purge_closed_connections_async(relay_pinfo.peer_id)
                 await self._host.connect(relay_pinfo)
@@ -693,6 +977,13 @@ class P2PNode:
             if not self._has_live_connection(self._host, target_id):
                 await self._purge_closed_connections_async(target_id)
                 await self._circuit_transport.dial(ma)
+                swarm = self._host.get_network()
+                dial_backoff = getattr(swarm, "dial_backoff", None)
+                if dial_backoff is not None:
+                    dial_backoff.clear(target_id)
+                neg_cache = getattr(swarm, "_negative_peer_cache", None)
+                if neg_cache is not None:
+                    neg_cache.evict(str(target_id))
         else:
             pinfo = info_from_p2p_addr(ma)
             target_id = pinfo.peer_id
@@ -736,7 +1027,7 @@ class P2PNode:
             self._relayed_addrs.append(circuit_addr)
         return circuit_addr
 
-    def start(self, startup_timeout: float = 20.0) -> None:
+    def start(self, startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SEC) -> None:
         """Start the py-libp2p host and background services inside a Trio thread."""
         if self.is_running:
             return
@@ -807,6 +1098,8 @@ class P2PNode:
             if should_serve_rpc:
                 host.set_stream_handler(self.config.rpc_protocol, self._handle_rpc_stream)
 
+            self._install_relayed_addrs_hook(host)
+            self._install_circuit_swarm_dial_hook(host, circuit_transport)
             listen_maddrs = self._build_listen_maddrs()
             async with AsyncExitStack() as stack:
                 await stack.enter_async_context(host.run(listen_addrs=listen_maddrs))
@@ -824,8 +1117,40 @@ class P2PNode:
                 self._autonat = autonat
                 self._nursery = nursery
                 self._peer_id = str(host.get_id())
-                self._listen_addrs = self._compute_advertised_listen_addrs(host)
                 self._relayed_addrs = []
+                self._bound_tcp_port = 0
+                for t_ma in host.get_transport_addrs():
+                    try:
+                        tcp_val = t_ma.value_for_protocol("tcp")
+                        if tcp_val is not None:
+                            self._bound_tcp_port = int(tcp_val)
+                            break
+                    except Exception:
+                        continue
+
+                # Connect/reserve relays BEFORE dialing bootstrap seeds so initial Identify
+                # and Signed Peer Records sent to seeds already include /p2p-circuit addrs.
+                is_outbound_only_client = self.config.role == "active" and not should_serve_rpc
+                for r_addr in self.config.relay_addrs:
+                    ep = (r_addr or "").strip()
+                    if not ep:
+                        continue
+                    try:
+                        if is_outbound_only_client:
+                            await self._connect_multiaddr_async(ep, add_to_dht=False)
+                        else:
+                            await self._reserve_relay_async(ep)
+                    except Exception as exc:
+                        action = "connect" if is_outbound_only_client else "reservation"
+                        logger.warning(
+                            "Peer [%s] relay %s at %s failed: %s",
+                            self._peer_id,
+                            action,
+                            ep,
+                            exc,
+                        )
+
+                self._listen_addrs = self._compute_advertised_listen_addrs(host)
 
                 for b_addr in self.config.bootstrap_addrs:
                     ep = (b_addr or "").strip()
@@ -836,20 +1161,6 @@ class P2PNode:
                     except Exception as exc:
                         logger.warning(
                             "Peer [%s] bootstrap connect to %s failed: %s",
-                            self._peer_id,
-                            ep,
-                            exc,
-                        )
-
-                for r_addr in self.config.relay_addrs:
-                    ep = (r_addr or "").strip()
-                    if not ep:
-                        continue
-                    try:
-                        await self._reserve_relay_async(ep)
-                    except Exception as exc:
-                        logger.warning(
-                            "Peer [%s] relay reservation at %s failed: %s",
                             self._peer_id,
                             ep,
                             exc,
@@ -886,6 +1197,7 @@ class P2PNode:
     def stop(self, timeout: float = 5.0) -> None:
         """Stop the py-libp2p host and terminate the Trio runner thread."""
         self._runner.stop(timeout=timeout)
+        self._bound_tcp_port = 0
         self._listen_addrs = []
         self._relayed_addrs = []
 
@@ -893,7 +1205,7 @@ class P2PNode:
         self,
         multiaddr_str: str,
         add_to_dht: bool = True,
-        timeout: float = 15.0,
+        timeout: float = DEFAULT_CONNECT_TIMEOUT_SEC,
     ) -> str:
         """Connect to a direct or /p2p-circuit multiaddr and return target peer_id."""
         pid = self._runner.run(
@@ -904,7 +1216,9 @@ class P2PNode:
         )
         return str(pid)
 
-    def reserve_relay(self, relay_multiaddr: str, timeout: float = 15.0) -> str:
+    def reserve_relay(
+        self, relay_multiaddr: str, timeout: float = DEFAULT_CONNECT_TIMEOUT_SEC
+    ) -> str:
         """Reserve a Circuit Relay v2 slot on a relay node after startup."""
         return self._runner.run(
             self._reserve_relay_async,
@@ -926,7 +1240,7 @@ class P2PNode:
                 raw.append(s)
         except Exception:
             pass
-        return raw
+        return _order_multiaddrs(raw)
 
     async def _ensure_connected_async(
         self,
@@ -952,22 +1266,9 @@ class P2PNode:
             except Exception:
                 pass
 
-        # Deduplicate while ordering direct multiaddrs before /p2p-circuit fallbacks
-        direct_addrs: List[str] = []
-        circuit_addrs: List[str] = []
-        seen = set()
-        for s in candidate_strs:
-            s_clean = (s or "").strip()
-            if not s_clean or s_clean in seen:
-                continue
-            seen.add(s_clean)
-            if "/p2p-circuit" in s_clean:
-                circuit_addrs.append(s_clean)
-            else:
-                direct_addrs.append(s_clean)
-
+        # Deduplicate while ordering: direct -> full circuit -> bare /p2p/<relay>/p2p-circuit
         last_exc: Optional[Exception] = None
-        for addr_str in direct_addrs + circuit_addrs:
+        for addr_str in _order_multiaddrs(candidate_strs):
             try:
                 await self._connect_multiaddr_async(addr_str, add_to_dht=False)
                 if self._has_live_connection(self._host, pid):
@@ -1054,7 +1355,7 @@ class P2PNode:
         method: str,
         payload: bytes,
         target_addrs: Optional[Sequence[str]] = None,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
     ) -> bytes:
         """Invoke a framed unary RPC over py-libp2p to target_peer_id."""
         return self._runner.run(
@@ -1072,7 +1373,7 @@ class P2PNode:
         method: str,
         k: int,
         validate_fn: Callable[[int, bytes], Optional[R]],
-        per_call_timeout: float = 10.0,
+        per_call_timeout: float = DEFAULT_GET_CHUNK_TIMEOUT_SEC,
         overall_timeout: Optional[float] = None,
     ) -> List[R]:
         """Fan out RPC calls concurrently and return as soon as k valid results arrive.
@@ -1344,7 +1645,7 @@ class P2PNode:
 
         return self._runner.run(_local_get, timeout=5.0)
 
-    def dht_refresh_and_republish(self, timeout: float = 15.0) -> None:
+    def dht_refresh_and_republish(self, timeout: float = DEFAULT_DHT_TIMEOUT_SEC) -> None:
         """Refresh KadDHT routing table and push unexpired local records to neighbors."""
         if self._dht is None or not self.is_running:
             return
@@ -1378,7 +1679,9 @@ class P2PNode:
 
         self._runner.run(_maint, timeout=timeout)
 
-    def dht_put_value(self, key: str, value: bytes, timeout: float = 15.0) -> None:
+    def dht_put_value(
+        self, key: str, value: bytes, timeout: float = DEFAULT_DHT_TIMEOUT_SEC
+    ) -> None:
         """Store a validated namespaced record into KadDHT."""
         if self._dht is None:
             raise RuntimeError("KadDHT is disabled on this P2PNode")
@@ -1390,7 +1693,7 @@ class P2PNode:
         self._runner.run(_put, timeout=timeout)
 
     def dht_get_value(
-        self, key: str, quorum: int = 1, timeout: float = 15.0
+        self, key: str, quorum: int = 1, timeout: float = DEFAULT_DHT_TIMEOUT_SEC
     ) -> Optional[bytes]:
         """Retrieve a namespaced record from KadDHT.
 
@@ -1408,7 +1711,7 @@ class P2PNode:
         return self._runner.run(_get, timeout=timeout)
 
     def dht_find_closest_peers(
-        self, target_key: bytes, count: int = 20, timeout: float = 15.0
+        self, target_key: bytes, count: int = 20, timeout: float = DEFAULT_DHT_TIMEOUT_SEC
     ) -> List[str]:
         """Find closest DHT server peer IDs to target_key."""
         if self._dht is None:
@@ -1423,7 +1726,9 @@ class P2PNode:
 
         return self._runner.run(_find, timeout=timeout)
 
-    def dht_find_peer(self, peer_id: str, timeout: float = 10.0) -> List[str]:
+    def dht_find_peer(
+        self, peer_id: str, timeout: float = DEFAULT_DHT_TIMEOUT_SEC
+    ) -> List[str]:
         """Resolve multiaddrs for peer_id via KadDHT peer routing."""
         if self._dht is None:
             return []
@@ -1433,11 +1738,13 @@ class P2PNode:
             pinfo = await self._dht.find_peer(ID.from_string(peer_id))
             if pinfo is None:
                 return []
-            return [
-                f"{ma}/p2p/{peer_id}" if f"/p2p/{peer_id}" not in str(ma) else str(ma)
-                for ma in pinfo.addrs
-                if not _is_wildcard_multiaddr(str(ma))
-            ]
+            return _order_multiaddrs(
+                [
+                    f"{ma}/p2p/{peer_id}" if f"/p2p/{peer_id}" not in str(ma) else str(ma)
+                    for ma in pinfo.addrs
+                    if not _is_wildcard_multiaddr(str(ma))
+                ]
+            )
 
         return self._runner.run(_find_peer, timeout=timeout)
 

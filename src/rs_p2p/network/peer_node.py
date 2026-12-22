@@ -13,7 +13,10 @@ from typing import List, Optional, Sequence
 
 from ..config import (
     DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
+    DEFAULT_DHT_TIMEOUT_SEC,
     DEFAULT_P2P_PORT,
+    DEFAULT_STARTUP_TIMEOUT_SEC,
+    DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
     DHT_REFRESH_INTERVAL_SEC,
     DHT_REPUBLISH_INTERVAL_SEC,
     NS_STORAGE_INDEX,
@@ -70,6 +73,9 @@ class PassivePeerServer:
         enable_dcutr: bool = True,
         enable_autonat: bool = True,
         enable_random_walk: bool = False,
+        rpc_timeout: float = DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
+        dht_timeout: float = DEFAULT_DHT_TIMEOUT_SEC,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SEC,
     ) -> None:
         self.node_id_str = node_id_str
         self._configured_port = int(port)
@@ -81,6 +87,15 @@ class PassivePeerServer:
         self.enable_dcutr = bool(enable_dcutr)
         self.enable_autonat = bool(enable_autonat)
         self.enable_random_walk = bool(enable_random_walk)
+        self.rpc_timeout = float(rpc_timeout)
+        self.dht_timeout = float(dht_timeout)
+        self.startup_timeout = float(startup_timeout)
+
+        self._default_relay_addrs = [
+            normalize_multiaddr(r, require_peer_id=True)
+            for r in (relay_addrs or [])
+            if r and r.strip()
+        ]
 
         if self._configured_port >= 0:
             listen_proto, listen_ip = parse_host_proto(host, allow_dns=False)
@@ -102,7 +117,7 @@ class PassivePeerServer:
             else:
                 self.advertise_host = listen_ip
 
-            if self.advertise_host in ("0.0.0.0", "::"):
+            if self.advertise_host in ("0.0.0.0", "::") and not self._default_relay_addrs:
                 addr_fmt = (
                     f"[{self.advertise_host}]:{self._configured_port}"
                     if ":" in self.advertise_host
@@ -119,15 +134,13 @@ class PassivePeerServer:
             self.host = host
             self.advertise_host = advertise_host or host
 
-        self._default_relay_addrs = [
-            normalize_multiaddr(r, require_peer_id=True)
-            for r in (relay_addrs or [])
-            if r and r.strip()
-        ]
-
         self.storage_dir = Path(storage_dir or (VOLUNTEER_STORAGE_DIR / node_id_str))
         self.storage = DiskStorage(self.storage_dir, node_id=node_id_str)
-        self.storage_servicer = StorageServicer(self.storage)
+        self.storage_servicer = StorageServicer(
+            self.storage,
+            chunk_timeout=self.rpc_timeout,
+            dht_timeout=self.dht_timeout,
+        )
 
         self.p2p: Optional[P2PNode] = None
         self._is_running = False
@@ -216,7 +229,7 @@ class PassivePeerServer:
             if self.p2p is None or not self.p2p.is_running:
                 break
             try:
-                self.p2p.dht_refresh_and_republish(timeout=15.0)
+                self.p2p.dht_refresh_and_republish(timeout=self.dht_timeout)
                 self._save_known_peers()
             except Exception as exc:
                 logger.debug("[%s] DHT maintenance error: %s", self.node_id_str, exc)
@@ -269,7 +282,7 @@ class PassivePeerServer:
         )
         self.p2p = P2PNode(cfg)
         self.storage_servicer.register_handlers(self.p2p)
-        self.p2p.start()
+        self.p2p.start(startup_timeout=self.startup_timeout)
         self._is_running = True
         self._stop_event.clear()
 
