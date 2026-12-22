@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
 import logging
 from pathlib import Path
 import threading
@@ -54,6 +55,60 @@ def _is_wildcard_multiaddr(addr: str) -> bool:
     return "/ip4/0.0.0.0/" in addr or "/ip6/::/" in addr
 
 
+def parse_host_proto(host: str, *, allow_dns: bool = False) -> Tuple[str, str]:
+    """Parse an IPv4/IPv6 literal (or optional DNS hostname) into (multiaddr_proto, canonical_value)."""
+    cleaned = (host or "").strip()
+    if not cleaned:
+        suffix = " or hostname" if allow_dns else ""
+        raise ValueError(f"Host must be a non-empty IP address{suffix}")
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if "%" in cleaned:
+        raise ValueError(
+            f"IPv6 zone/scope IDs are not supported in libp2p multiaddrs: {host!r}. "
+            "Use a global/ULA IPv6 address or '::'."
+        )
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        return ("ip6", ip.compressed) if ip.version == 6 else ("ip4", ip.compressed)
+    except ValueError:
+        if (
+            allow_dns
+            and ":" not in cleaned
+            and "/" not in cleaned
+            and not any(ch.isspace() for ch in cleaned)
+        ):
+            try:
+                multiaddr.Multiaddr(f"/dns/{cleaned}")
+            except Exception as exc:
+                raise ValueError(f"Invalid DNS hostname {host!r}: {exc}") from exc
+            return ("dns", cleaned)
+        suffix = " or DNS hostname" if allow_dns else ""
+        raise ValueError(
+            f"Invalid host {host!r}: expected an IPv4 or IPv6 address{suffix}"
+        ) from None
+
+
+def normalize_multiaddr(addr: str, *, require_peer_id: bool = False) -> str:
+    """Validate and canonicalize a libp2p multiaddr string (including IPv6 compression)."""
+    cleaned = (addr or "").strip()
+    if not cleaned.startswith("/"):
+        raise ValueError(
+            f"Invalid multiaddr {addr!r}: must start with '/' "
+            "(e.g. /ip6/<addr>/tcp/<port>/p2p/<peer_id>)"
+        )
+    try:
+        ma = multiaddr.Multiaddr(cleaned)
+    except Exception as exc:
+        raise ValueError(
+            f"Invalid multiaddr {addr!r} (for IPv6 use /ip6/<addr>/tcp/<port> without "
+            f"brackets or %zone): {exc}"
+        ) from exc
+    if require_peer_id and not ma.get_peer_id():
+        raise ValueError(f"Multiaddr {addr!r} is missing a /p2p/<peer_id> component")
+    return str(ma)
+
+
 def make_dht_target_key(seed: str | bytes) -> bytes:
     """Create a 34-byte SHA-256 multihash target key compatible with py-libp2p FIND_NODE."""
     raw = seed.encode("utf-8") if isinstance(seed, str) else bytes(seed)
@@ -76,7 +131,7 @@ class P2PNodeConfig:
     """Configuration for a py-libp2p host participating in the OpenGP mesh/storage overlay."""
 
     role: str = "passive"  # "passive" (DHT server), "active" (DHT client), or "relay"
-    listen_host: str = "127.0.0.1"
+    listen_host: Optional[str] = "127.0.0.1"
     listen_port: int = 0  # < 0 disables listening (useful for client-only active nodes)
     advertise_host: Optional[str] = None
     key_path: Optional[Path] = None
@@ -176,6 +231,61 @@ class P2PNode:
         self._listen_addrs: List[str] = []
         self._relayed_addrs: List[str] = []
 
+        (
+            self._eff_listen_proto,
+            self._eff_listen_ip,
+            self._adv_proto,
+            self._adv_val,
+        ) = self._resolve_listen_and_advertise()
+
+    def _resolve_listen_and_advertise(
+        self,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        if self.config.listen_port < 0:
+            return (None, None, None, None)
+
+        listen_proto, listen_ip = parse_host_proto(
+            self.config.listen_host or "", allow_dns=False
+        )
+        adv_raw = (self.config.advertise_host or "").strip()
+        adv_proto, adv_val = (
+            parse_host_proto(adv_raw, allow_dns=True) if adv_raw else (None, None)
+        )
+
+        if listen_proto == "ip6" and ipaddress.IPv6Address(listen_ip).is_link_local:
+            logger.warning(
+                "listen_host '%s' is IPv6 link-local (fe80::/10); peers cannot dial it "
+                "via libp2p multiaddrs without zone IDs. Use a global/ULA IPv6 address or '::'.",
+                listen_ip,
+            )
+        if adv_proto == "ip6" and adv_val and ipaddress.IPv6Address(adv_val).is_link_local:
+            logger.warning(
+                "advertise_host '%s' is IPv6 link-local (fe80::/10); remote peers cannot "
+                "dial it via libp2p multiaddrs. Use a global/ULA IPv6 address.",
+                adv_val,
+            )
+
+        if listen_proto == "ip4" and listen_ip == "0.0.0.0" and adv_proto == "ip6":
+            logger.info(
+                "Upgrading wildcard listen_host '0.0.0.0' to '::' to listen on IPv6 "
+                "for advertise_host '%s'",
+                adv_val,
+            )
+            listen_proto, listen_ip = "ip6", "::"
+        elif listen_proto == "ip4" and adv_proto == "ip6":
+            raise ValueError(
+                f"Cannot advertise IPv6 address '{adv_val}' while listening on "
+                f"IPv4-only host '{listen_ip}'; pass --host :: or --host {adv_val}."
+            )
+        elif listen_proto == "ip6" and listen_ip != "::" and adv_proto == "ip4":
+            raise ValueError(
+                f"Cannot advertise IPv4 address '{adv_val}' while listening on "
+                f"IPv6-only host '{listen_ip}'; pass --host 0.0.0.0, --host ::, "
+                "or an IPv4 --host."
+            )
+
+        return (listen_proto, listen_ip, adv_proto, adv_val)
+
     @property
     def is_running(self) -> bool:
         return self._runner.is_running and self._host is not None
@@ -223,13 +333,11 @@ class P2PNode:
             self._rpc_handlers[method] = handler
 
     def _build_listen_maddrs(self) -> List[multiaddr.Multiaddr]:
-        if self.config.role == "active" and self.config.listen_port < 0:
-            return []
-        if self.config.listen_port < 0:
+        if self._eff_listen_proto is None or self._eff_listen_ip is None:
             return []
         return [
             multiaddr.Multiaddr(
-                f"/ip4/{self.config.listen_host}/tcp/{int(self.config.listen_port)}"
+                f"/{self._eff_listen_proto}/{self._eff_listen_ip}/tcp/{int(self.config.listen_port)}"
             )
         ]
 
@@ -241,46 +349,59 @@ class P2PNode:
             roles |= RelayRole.HOP
         return roles
 
-    def _compute_advertised_listen_addrs(self, host: Any) -> List[str]:
-        raw_addrs = [str(a) for a in host.get_addrs()]
-        adv = (self.config.advertise_host or "").strip()
-        if not adv or adv == self.config.listen_host:
-            non_wild = [a for a in raw_addrs if not _is_wildcard_multiaddr(a)]
-            return non_wild if non_wild else raw_addrs
-        src_prefix = f"/ip4/{self.config.listen_host}/"
-        dst_prefix = f"/ip4/{adv}/"
-        rewritten = [a.replace(src_prefix, dst_prefix, 1) for a in raw_addrs]
-        non_wild = [a for a in rewritten if not _is_wildcard_multiaddr(a)]
-        return non_wild if non_wild else rewritten
+    def _build_addrs_factory(
+        self,
+    ) -> Callable[[Sequence[multiaddr.Multiaddr]], List[multiaddr.Multiaddr]]:
+        listen_proto = self._eff_listen_proto
+        listen_ip = self._eff_listen_ip
+        adv_proto = self._adv_proto
+        adv_val = self._adv_val
+        should_rewrite = (
+            listen_proto is not None
+            and listen_ip is not None
+            and adv_proto is not None
+            and adv_val is not None
+            and (adv_proto, adv_val) != (listen_proto, listen_ip)
+        )
 
-    def _install_advertised_addrs_hook(self, host: Any) -> None:
-        """Rewrite/filter wildcard bind addresses returned by host.get_addrs().
-
-        py-libp2p Identify (/ipfs/id/1.0.0) and KadDHT read host.get_addrs() directly;
-        without this hook, binding --host 0.0.0.0 with --advertise-host <IP> leaks
-        unroutable /ip4/0.0.0.0/tcp/... addresses to peers.
-        """
-        orig_get_addrs = host.get_addrs
-        adv = (self.config.advertise_host or "").strip()
-        src_prefix = f"/ip4/{self.config.listen_host}/"
-        dst_prefix = f"/ip4/{adv}/" if adv else ""
-
-        def _advertised_get_addrs() -> List[multiaddr.Multiaddr]:
-            raw = orig_get_addrs() or []
+        def _addrs_factory(
+            candidates: Sequence[multiaddr.Multiaddr],
+        ) -> List[multiaddr.Multiaddr]:
             rewritten: List[multiaddr.Multiaddr] = []
             seen: set[str] = set()
-            for ma in raw:
-                s = str(ma)
-                if adv and adv != self.config.listen_host and src_prefix in s:
-                    s = s.replace(src_prefix, dst_prefix, 1)
-                if s in seen:
-                    continue
-                seen.add(s)
-                rewritten.append(multiaddr.Multiaddr(s))
+            for ma in candidates:
+                new_ma = ma
+                if should_rewrite:
+                    names = {p.name for p in ma.protocols()}
+                    if "p2p-circuit" not in names:
+                        try:
+                            tcp_port = ma.value_for_protocol("tcp")
+                        except Exception:
+                            tcp_port = None
+                        try:
+                            host_val = ma.value_for_protocol(listen_proto)  # type: ignore[arg-type]
+                        except Exception:
+                            host_val = None
+                        if host_val is not None:
+                            try:
+                                host_val = ipaddress.ip_address(host_val).compressed
+                            except ValueError:
+                                pass
+                        if tcp_port is not None and host_val == listen_ip:
+                            new_ma = multiaddr.Multiaddr(
+                                f"/{adv_proto}/{adv_val}/tcp/{tcp_port}"
+                            )
+                key = str(new_ma)
+                if key not in seen:
+                    seen.add(key)
+                    rewritten.append(new_ma)
             non_wild = [ma for ma in rewritten if not _is_wildcard_multiaddr(str(ma))]
             return non_wild if non_wild else rewritten
 
-        host.get_addrs = _advertised_get_addrs  # type: ignore[method-assign]
+        return _addrs_factory
+
+    def _compute_advertised_listen_addrs(self, host: Any) -> List[str]:
+        return [str(a) for a in host.get_addrs()]
 
     def _install_client_isolation_guard(self, host: Any, dht: KadDHT) -> None:
         """Ensure DHTMode.CLIENT peers never enter passive SERVER routing tables."""
@@ -484,7 +605,7 @@ class P2PNode:
         if not ok:
             raise RuntimeError(f"Relay reservation rejected by {relay_addr_str}")
 
-        circuit_addr = f"{relay_addr_str}/p2p-circuit/p2p/{self._peer_id}"
+        circuit_addr = f"{relay_ma}/p2p-circuit/p2p/{self._peer_id}"
         if circuit_addr not in self._relayed_addrs:
             self._relayed_addrs.append(circuit_addr)
         return circuit_addr
@@ -502,6 +623,8 @@ class P2PNode:
                 key_pair=kp,
                 sec_opt=sec_opt,
                 psk=self.config.psk,
+                bootstrap_allow_ipv6=True,
+                addrs_factory=self._build_addrs_factory(),
             )
 
             limits = self.config.relay_limits or default_relay_limits()
@@ -557,7 +680,6 @@ class P2PNode:
             if should_serve_rpc:
                 host.set_stream_handler(self.config.rpc_protocol, self._handle_rpc_stream)
 
-            self._install_advertised_addrs_hook(host)
             listen_maddrs = self._build_listen_maddrs()
             async with AsyncExitStack() as stack:
                 await stack.enter_async_context(host.run(listen_addrs=listen_maddrs))
@@ -695,6 +817,8 @@ class P2PNode:
                 if pinfo is not None:
                     for ma in pinfo.addrs:
                         s = str(ma)
+                        if _is_wildcard_multiaddr(s):
+                            continue
                         if f"/p2p/{pid}" not in s:
                             s = f"{s}/p2p/{pid}"
                         candidate_strs.append(s)

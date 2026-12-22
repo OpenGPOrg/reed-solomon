@@ -488,6 +488,173 @@ def test_relayed_passive_peer_store_and_restore() -> None:
     print("✓ test_relayed_passive_peer_store_and_restore passed")
 
 
+def test_ipv6_passive_cluster_active_client_and_relay() -> None:
+    from rs_p2p.proto import storage_pb2
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="rs_ipv6_cluster_"))
+    relay = None
+    neg1 = None
+    peers = []
+    client = None
+    restorer = None
+    try:
+        # ActiveNodeClient must reject malformed /ip4/<ipv6> seed multiaddrs fail-fast
+        bad_pid = _random_peer_id()
+        try:
+            ActiveNodeClient(seed_endpoints=[f"/ip4/2402:d000::1/tcp/4001/p2p/{bad_pid}"])
+            raise AssertionError("Expected ValueError for /ip4/<ipv6> seed multiaddr")
+        except ValueError:
+            pass
+
+        k, m = 4, 2
+        relay = P2PRelayServer(
+            listen_host="0.0.0.0",
+            listen_port=0,
+            advertise_host="::1",
+            relay_limits=default_relay_limits(),
+            enable_dht=False,
+        )
+        relay.start()
+        assert relay.primary_addr.startswith("/ip6/::1/tcp/"), relay.primary_addr
+
+        # Peer 0 (seed): 0.0.0.0 -> :: wildcard upgrade with advertise_host=::1
+        p0 = PassivePeerServer(
+            "ipv6_peer_0",
+            host="0.0.0.0",
+            port=0,
+            advertise_host="::1",
+            storage_dir=temp_dir / "ipv6_peer_0",
+        )
+        p0.start(seed_endpoints=[])
+        peers.append(p0)
+        assert p0.primary_addr.startswith("/ip6/::1/tcp/"), p0.primary_addr
+
+        # Peer 1: explicit :: bind with advertise_host=::1
+        p1 = PassivePeerServer(
+            "ipv6_peer_1",
+            host="::",
+            port=0,
+            advertise_host="::1",
+            storage_dir=temp_dir / "ipv6_peer_1",
+        )
+        p1.start(seed_endpoints=[p0.primary_addr])
+        peers.append(p1)
+        assert p1.primary_addr.startswith("/ip6/::1/tcp/"), p1.primary_addr
+
+        # Peers 2..4: direct ::1 bind
+        for i in (2, 3, 4):
+            p = PassivePeerServer(
+                f"ipv6_peer_{i}",
+                host="::1",
+                port=0,
+                storage_dir=temp_dir / f"ipv6_peer_{i}",
+            )
+            p.start(seed_endpoints=[p0.primary_addr])
+            peers.append(p)
+            assert p.primary_addr.startswith("/ip6/::1/tcp/"), p.primary_addr
+
+        # Peer 5: passive peer reserving on IPv6 Circuit Relay v2 (port=0 matches test_relayed_passive_peer_store_and_restore)
+        p5 = PassivePeerServer(
+            "ipv6_peer_5_relayed",
+            host="::1",
+            port=0,
+            storage_dir=temp_dir / "ipv6_peer_5_relayed",
+            relay_addrs=[relay.primary_addr],
+            enable_dcutr=False,
+        )
+        p5.start(seed_endpoints=[])
+        peers.append(p5)
+        assert p5.relayed_addrs, "IPv6 relayed passive peer failed reservation"
+        assert p5.relayed_addrs[0].startswith("/ip6/::1/tcp/"), p5.relayed_addrs
+        assert "/p2p-circuit/p2p/" in p5.relayed_addrs[0]
+        assert p0.p2p is not None
+        p0.p2p.connect_peer(p5.relayed_addrs[0], add_to_dht=True)
+        time.sleep(0.4)
+
+        # Bootstrap ActiveNodeClient using uncompressed IPv6 seed variant
+        expanded_seed = p0.primary_addr.replace("/ip6/::1/", "/ip6/0:0:0:0:0:0:0:1/", 1)
+        client = ActiveNodeClient(
+            seed_endpoints=[expanded_seed],
+            relay_addrs=[relay.primary_addr],
+            client_node_id="ipv6_client",
+            enable_dcutr=False,
+        )
+        assert client.seed_endpoints[0] == p0.primary_addr
+
+        # Verify strict port=-1 passive peer works over IPv6 Circuit Relay v2 (zero direct TCP sockets)
+        neg1 = PassivePeerServer(
+            "ipv6_port_neg1",
+            host="0.0.0.0",
+            port=-1,
+            storage_dir=temp_dir / "ipv6_port_neg1",
+            relay_addrs=[relay.primary_addr],
+            enable_dcutr=False,
+        )
+        neg1.start(seed_endpoints=[])
+        assert neg1.listen_addrs == [], neg1.listen_addrs
+        assert neg1.relayed_addrs and neg1.relayed_addrs[0].startswith("/ip6/::1/tcp/"), (
+            neg1.relayed_addrs
+        )
+        health_raw = client.p2p.rpc_call(
+            neg1.peer_id,
+            "GetHealth",
+            storage_pb2.HealthRequest().SerializeToString(),
+            target_addrs=neg1.relayed_addrs,
+            timeout=15.0,
+        )
+        health = storage_pb2.HealthResponse.FromString(health_raw)
+        assert health.node_id == "ipv6_port_neg1" and health.status == "healthy", health
+
+        payload = b"IPV6_PASSIVE_CLUSTER_DATA_" * 512
+        manifest = client.send_checkpoint_activations(
+            activation_payload=payload,
+            checkpoint_id="chk_ipv6_cluster",
+            k=k,
+            m=m,
+            serializer_name="raw",
+        )
+        assert len(manifest["chunks"]) == k + m
+        assert len({c["peer_id"] for c in manifest["chunks"]}) == k + m
+        for chk in manifest["chunks"]:
+            assert chk["endpoint"].startswith("/ip6/::1/"), f"Bad chunk endpoint: {chk}"
+            assert "/ip4/" not in chk["endpoint"] and "/ip6/::/" not in chk["endpoint"]
+            for addr in chk["addrs"]:
+                assert addr.startswith("/ip6/::1/"), f"Bad chunk addr: {addr}"
+                assert "/ip4/" not in addr and "/ip6/::/" not in addr
+
+        # Kill m=2 peers (including seed p0 and p1) so IPv6 relayed peer MUST serve a shard
+        peers[0].stop()
+        peers[1].stop()
+        time.sleep(0.2)
+
+        restorer = ActiveNodeClient(
+            seed_endpoints=[peers[2].primary_addr],
+            relay_addrs=[relay.primary_addr],
+            client_node_id="ipv6_restorer",
+            enable_dcutr=False,
+        )
+        restored, _ = restorer.receive_backup("chk_ipv6_cluster", serializer_name="raw")
+        assert restored == payload
+    finally:
+        if client is not None:
+            client.close()
+        if restorer is not None:
+            restorer.close()
+        if neg1 is not None:
+            neg1.stop()
+        for p in peers:
+            p.stop()
+        if relay is not None:
+            relay.stop()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    alive_p2p = [
+        t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("p2p-")
+    ]
+    assert not alive_p2p, f"Dangling p2p Trio threads after shutdown: {alive_p2p}"
+    print("✓ test_ipv6_passive_cluster_active_client_and_relay passed")
+
+
 if __name__ == "__main__":
     test_atomic_disk_storage()
     test_active_client_does_not_pollute_routing_table()
@@ -495,4 +662,5 @@ if __name__ == "__main__":
     test_passive_raid_offload_local_chunk_and_failover()
     test_large_payload_exceeding_4mb_and_fast_early_restore()
     test_relayed_passive_peer_store_and_restore()
+    test_ipv6_passive_cluster_active_client_and_relay()
     print("\nAll py-libp2p KadDHT, NAT Relay, and passive-RAID tests passed!")

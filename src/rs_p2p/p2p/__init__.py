@@ -7,8 +7,11 @@ from .node import (
     P2PNode,
     P2PNodeConfig,
     P2PRelayServer,
+    _is_wildcard_multiaddr as is_wildcard_multiaddr,
     default_relay_limits,
     make_dht_target_key,
+    normalize_multiaddr,
+    parse_host_proto,
 )
 from .trio_runner import TrioLoopRunner
 
@@ -25,5 +28,8 @@ __all__ = [
     "P2PNodeConfig",
     "P2PRelayServer",
     "default_relay_limits",
+    "is_wildcard_multiaddr",
     "make_dht_target_key",
+    "normalize_multiaddr",
+    "parse_host_proto",
 ]

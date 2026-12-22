@@ -19,7 +19,7 @@ from ..config import (
     NS_STORAGE_INDEX,
     VOLUNTEER_STORAGE_DIR,
 )
-from ..p2p import P2PNode, P2PNodeConfig
+from ..p2p import P2PNode, P2PNodeConfig, normalize_multiaddr, parse_host_proto
 from ..storage.disk import DiskStorage
 from .services import StorageServicer
 
@@ -72,29 +72,58 @@ class PassivePeerServer:
         enable_random_walk: bool = False,
     ) -> None:
         self.node_id_str = node_id_str
-        self.host = host
-        self.advertise_host = advertise_host or host
         self._configured_port = int(port)
         self.max_workers = int(max_workers)
         self.refresh_interval = float(refresh_interval)
         self.republish_interval = float(republish_interval)
-        self._default_relay_addrs = [
-            r.strip() for r in (relay_addrs or []) if r and r.strip()
-        ]
         self.psk = psk
         self.max_peers_per_subnet = int(max_peers_per_subnet)
         self.enable_dcutr = bool(enable_dcutr)
         self.enable_autonat = bool(enable_autonat)
         self.enable_random_walk = bool(enable_random_walk)
 
-        if self.advertise_host in ("0.0.0.0", "::"):
-            logger.warning(
-                "Peer [%s] advertising unspecified address %s:%d. "
-                "Pass a reachable LAN IP via --host or --advertise-host for multi-machine clusters.",
-                self.node_id_str,
-                self.advertise_host,
-                self._configured_port,
-            )
+        if self._configured_port >= 0:
+            listen_proto, listen_ip = parse_host_proto(host, allow_dns=False)
+            self.host = listen_ip
+            if advertise_host and advertise_host.strip():
+                adv_proto, adv_val = parse_host_proto(advertise_host, allow_dns=True)
+                self.advertise_host = adv_val
+                if listen_proto == "ip4" and listen_ip != "0.0.0.0" and adv_proto == "ip6":
+                    raise ValueError(
+                        f"Cannot advertise IPv6 address '{adv_val}' while listening on "
+                        f"IPv4-only host '{listen_ip}'; pass --host :: or --host {adv_val}."
+                    )
+                if listen_proto == "ip6" and listen_ip != "::" and adv_proto == "ip4":
+                    raise ValueError(
+                        f"Cannot advertise IPv4 address '{adv_val}' while listening on "
+                        f"IPv6-only host '{listen_ip}'; pass --host 0.0.0.0, --host ::, "
+                        "or an IPv4 --host."
+                    )
+            else:
+                self.advertise_host = listen_ip
+
+            if self.advertise_host in ("0.0.0.0", "::"):
+                addr_fmt = (
+                    f"[{self.advertise_host}]:{self._configured_port}"
+                    if ":" in self.advertise_host
+                    else f"{self.advertise_host}:{self._configured_port}"
+                )
+                logger.warning(
+                    "Peer [%s] advertising unspecified address %s. "
+                    "Pass a reachable LAN/WAN IPv4 or IPv6 address via --host or "
+                    "--advertise-host for multi-machine clusters.",
+                    self.node_id_str,
+                    addr_fmt,
+                )
+        else:
+            self.host = host
+            self.advertise_host = advertise_host or host
+
+        self._default_relay_addrs = [
+            normalize_multiaddr(r, require_peer_id=True)
+            for r in (relay_addrs or [])
+            if r and r.strip()
+        ]
 
         self.storage_dir = Path(storage_dir or (VOLUNTEER_STORAGE_DIR / node_id_str))
         self.storage = DiskStorage(self.storage_dir, node_id=node_id_str)
@@ -144,7 +173,20 @@ class PassivePeerServer:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                return [str(x).strip() for x in data if isinstance(x, str) and x.strip()]
+                out: List[str] = []
+                for x in data:
+                    if not isinstance(x, str) or not x.strip():
+                        continue
+                    try:
+                        out.append(normalize_multiaddr(x, require_peer_id=True))
+                    except ValueError as exc:
+                        logger.warning(
+                            "[%s] Skipping invalid known peer multiaddr in %s: %s",
+                            self.node_id_str,
+                            path,
+                            exc,
+                        )
+                return out
         except Exception as exc:
             logger.warning("Failed loading %s: %s", path, exc)
         return []
@@ -188,13 +230,21 @@ class PassivePeerServer:
         if self._is_running:
             return
 
-        explicit_seeds = [s.strip() for s in (seed_endpoints or []) if s and s.strip()]
+        explicit_seeds = [
+            normalize_multiaddr(s, require_peer_id=True)
+            for s in (seed_endpoints or [])
+            if s and s.strip()
+        ]
         persisted_peers = self._load_known_peers()
         bootstrap_addrs = list(dict.fromkeys(explicit_seeds + persisted_peers))
 
         relays = list(
             dict.fromkeys(
-                [r.strip() for r in (relay_addrs or self._default_relay_addrs) if r and r.strip()]
+                [
+                    normalize_multiaddr(r, require_peer_id=True)
+                    for r in (relay_addrs or self._default_relay_addrs)
+                    if r and r.strip()
+                ]
             )
         )
 

@@ -57,7 +57,7 @@ def main():
     seed_p = subparsers.add_parser("seed", help="Start a KadDHT bootstrap seed + passive node")
     seed_p.add_argument("--node-id", default="seed_bootstrap", help="Unique node identifier")
     seed_p.add_argument("--port", type=int, default=DEFAULT_P2P_PORT, help="TCP port to listen on")
-    seed_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
+    seed_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind (IPv4 or IPv6, e.g. 0.0.0.0 or ::)")
     seed_p.add_argument("--advertise-host", default=None, help="Reachable LAN/WAN host advertised in multiaddrs")
     seed_p.add_argument("--seeds", nargs="*", default=[], help="Optional peer multiaddrs to interconnect seeds")
     seed_p.add_argument("--relays", nargs="*", default=[], help="Optional Circuit Relay v2 multiaddrs")
@@ -68,7 +68,7 @@ def main():
     peer_p = subparsers.add_parser("peer", help="Run a passive volunteer storage daemon")
     peer_p.add_argument("--node-id", required=True, help="Unique node identifier")
     peer_p.add_argument("--port", type=int, default=DEFAULT_P2P_PORT, help="TCP port to listen on")
-    peer_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
+    peer_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind (IPv4 or IPv6, e.g. 0.0.0.0 or ::)")
     peer_p.add_argument("--advertise-host", default=None, help="Reachable LAN/WAN host advertised in multiaddrs")
     peer_p.add_argument("--seeds", nargs="*", default=[], help="Bootstrap peer multiaddrs")
     peer_p.add_argument("--relays", nargs="*", default=[], help="Circuit Relay v2 multiaddrs")
@@ -97,7 +97,7 @@ def main():
 
     # 6. public Circuit Relay v2 + Bootstrap daemon
     relay_p = subparsers.add_parser("relay", help="Run a py-libp2p Circuit Relay v2 + Bootstrap node")
-    relay_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind")
+    relay_p.add_argument("--host", default="0.0.0.0", help="Host interface to bind (IPv4 or IPv6, e.g. 0.0.0.0 or ::)")
     relay_p.add_argument("--port", type=int, default=DEFAULT_RELAY_PORT, help="TCP port to listen on")
     relay_p.add_argument("--advertise-host", default=None, help="Public IP/hostname advertised in multiaddrs")
     relay_p.add_argument("--dir", default=None, help="Directory to store persistent peer.key")

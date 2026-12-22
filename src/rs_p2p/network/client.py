@@ -21,7 +21,13 @@ from ..config import (
 )
 from ..core.codec import RSCodec
 from ..core.serializer import get_serializer
-from ..p2p import P2PNode, P2PNodeConfig, make_dht_target_key
+from ..p2p import (
+    P2PNode,
+    P2PNodeConfig,
+    is_wildcard_multiaddr,
+    make_dht_target_key,
+    normalize_multiaddr,
+)
 from ..proto import storage_pb2
 
 logger = logging.getLogger("ActiveNodeClient")
@@ -53,13 +59,21 @@ class ActiveNodeClient:
         enable_dcutr: bool = False,
     ) -> None:
         self.client_node_id_str = client_node_id or f"active_{uuid.uuid4().hex[:8]}"
-        self.seed_endpoints = [ep.strip() for ep in seed_endpoints if ep and ep.strip()]
-        self.relay_addrs = [r.strip() for r in (relay_addrs or []) if r and r.strip()]
+        self.seed_endpoints = [
+            normalize_multiaddr(ep, require_peer_id=True)
+            for ep in seed_endpoints
+            if ep and ep.strip()
+        ]
+        self.relay_addrs = [
+            normalize_multiaddr(r, require_peer_id=True)
+            for r in (relay_addrs or [])
+            if r and r.strip()
+        ]
 
         self.p2p = P2PNode(
             P2PNodeConfig(
                 role="active",
-                listen_host="127.0.0.1",
+                listen_host=None,
                 listen_port=-1,  # Strict Client Mode: zero inbound listening ports
                 bootstrap_addrs=self.seed_endpoints,
                 relay_addrs=self.relay_addrs,
@@ -97,6 +111,8 @@ class ActiveNodeClient:
 
         if prefer_passive_node and prefer_passive_node.strip():
             pref = prefer_passive_node.strip()
+            if pref.startswith("/"):
+                pref = normalize_multiaddr(pref, require_peer_id=True)
             pref_pid = _extract_peer_id(pref)
             if pref_pid:
                 if pref.startswith("/"):
@@ -278,10 +294,38 @@ class ActiveNodeClient:
             peer_id = meta.get("peer_id") or _extract_peer_id(meta.get("endpoint", ""))
             if not peer_id:
                 continue
-            addrs: List[str] = [str(a) for a in (meta.get("addrs") or []) if a]
+            addrs: List[str] = []
+            for a in (meta.get("addrs") or []):
+                if not a:
+                    continue
+                try:
+                    norm_a = normalize_multiaddr(str(a), require_peer_id=False)
+                except ValueError as exc:
+                    logger.warning(
+                        "Skipping malformed chunk addr %r for peer %s: %s",
+                        a,
+                        peer_id,
+                        exc,
+                    )
+                    continue
+                if is_wildcard_multiaddr(norm_a):
+                    continue
+                if norm_a not in addrs:
+                    addrs.append(norm_a)
             ep = meta.get("endpoint")
-            if ep and str(ep).startswith("/") and ep not in addrs:
-                addrs.append(str(ep))
+            if ep and str(ep).strip().startswith("/"):
+                try:
+                    norm_ep = normalize_multiaddr(str(ep), require_peer_id=False)
+                except ValueError as exc:
+                    logger.warning(
+                        "Skipping malformed chunk endpoint %r for peer %s: %s",
+                        ep,
+                        peer_id,
+                        exc,
+                    )
+                else:
+                    if not is_wildcard_multiaddr(norm_ep) and norm_ep not in addrs:
+                        addrs.append(norm_ep)
             addrs = list(dict.fromkeys(addrs + seed_addrs_by_pid.get(peer_id, [])))
             req_bytes = storage_pb2.GetChunkRequest(chunk_id=meta["chunk_id"]).SerializeToString()
             targets.append((peer_id, addrs, req_bytes))

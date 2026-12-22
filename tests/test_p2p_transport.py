@@ -23,6 +23,8 @@ from rs_p2p.p2p import (
     P2PRelayServer,
     P2PRpcError,
     default_relay_limits,
+    normalize_multiaddr,
+    parse_host_proto,
 )
 from rs_p2p.proto import storage_pb2
 
@@ -384,12 +386,172 @@ def test_tls_rejects_tampered_peer_id() -> None:
     print("✓ test_tls_rejects_tampered_peer_id passed")
 
 
+def test_ipv6_multiaddr_helpers_listen_advertise_and_identify() -> None:
+    # 1. Unit tests for parse_host_proto
+    assert parse_host_proto("127.0.0.1") == ("ip4", "127.0.0.1")
+    assert parse_host_proto("0.0.0.0") == ("ip4", "0.0.0.0")
+    assert parse_host_proto("::1") == ("ip6", "::1")
+    assert parse_host_proto("[::1]") == ("ip6", "::1")
+    assert parse_host_proto("0:0:0:0:0:0:0:1") == ("ip6", "::1")
+    assert parse_host_proto("2402:D000:a500:2a86:d77c:ae3b:b3e2:1175") == (
+        "ip6",
+        "2402:d000:a500:2a86:d77c:ae3b:b3e2:1175",
+    )
+    assert parse_host_proto("relay.example.com", allow_dns=True) == ("dns", "relay.example.com")
+
+    for bad_host in ("", "fe80::1%wlp4s0", "not-an-ip"):
+        try:
+            parse_host_proto(bad_host)
+            raise AssertionError(f"Expected ValueError for host={bad_host!r}")
+        except ValueError:
+            pass
+
+    # 2. Unit tests for normalize_multiaddr
+    sample_pid = str(ID.from_pubkey(create_new_key_pair().public_key))
+    assert (
+        normalize_multiaddr(
+            f"/ip6/2402:D000:a500:2a86:0000:0000:0000:0001/tcp/4001/p2p/{sample_pid}",
+            require_peer_id=True,
+        )
+        == f"/ip6/2402:d000:a500:2a86::1/tcp/4001/p2p/{sample_pid}"
+    )
+    assert (
+        normalize_multiaddr(f"/dns/relay.example.com/tcp/4001/p2p/{sample_pid}", require_peer_id=True)
+        == f"/dns/relay.example.com/tcp/4001/p2p/{sample_pid}"
+    )
+    for bad_ma, req_pid in (
+        (f"/ip4/2402:d000:a500:2a86:d77c:ae3b:b3e2:1175/tcp/4001/p2p/{sample_pid}", True),
+        (f"/ip6/[2402:d000::1]/tcp/4001/p2p/{sample_pid}", True),
+        (f"/ip6/fe80::1%wlp4s0/tcp/4001/p2p/{sample_pid}", True),
+        ("/ip6/::1/tcp/4001", True),
+        ("127.0.0.1:4001", False),
+    ):
+        try:
+            normalize_multiaddr(bad_ma, require_peer_id=req_pid)
+            raise AssertionError(f"Expected ValueError for multiaddr={bad_ma!r}")
+        except ValueError:
+            pass
+
+    # 3. Non-wildcard IPv4/IPv6 mismatch rejection
+    for l_host, a_host in (
+        ("127.0.0.1", "2402:d000:a500:2a86:d77c:ae3b:b3e2:1175"),
+        ("::1", "192.168.1.10"),
+    ):
+        try:
+            P2PNode(
+                P2PNodeConfig(
+                    role="passive",
+                    listen_host=l_host,
+                    listen_port=0,
+                    advertise_host=a_host,
+                    enable_dht=False,
+                )
+            )
+            raise AssertionError(f"Expected ValueError for mismatch {l_host!r} -> {a_host!r}")
+        except ValueError:
+            pass
+
+    # 4. Wildcard 0.0.0.0 -> :: upgrade with global IPv6 advertise_host (no /ip4/ emitted)
+    gua = "2402:d000:a500:2a86:d77c:ae3b:b3e2:1175"
+    gua_node = P2PNode(
+        P2PNodeConfig(
+            role="passive",
+            listen_host="0.0.0.0",
+            listen_port=0,
+            advertise_host=gua,
+            enable_dht=False,
+        )
+    )
+    gua_node.start()
+    try:
+        assert gua_node.listen_addrs, "Expected advertised listen addrs for GUA node"
+        addr = gua_node.listen_addrs[0]
+        assert addr.startswith(f"/ip6/{gua}/tcp/"), f"Unexpected GUA addr: {addr}"
+        assert addr.endswith(f"/p2p/{gua_node.peer_id}")
+        assert "/ip4/" not in addr
+        assert "/ip6/::/" not in addr
+    finally:
+        gua_node.stop()
+
+    # 5. Live IPv6 TLS RPC + Identify peerstore check with 0.0.0.0 -> ::1 wildcard upgrade
+    srv = P2PNode(
+        P2PNodeConfig(
+            role="passive",
+            listen_host="0.0.0.0",
+            listen_port=0,
+            advertise_host="::1",
+            enable_dht=False,
+        )
+    )
+    srv.register_rpc_handler("ping", lambda raw: b"pong:" + raw)
+    peer_v6 = P2PNode(
+        P2PNodeConfig(
+            role="passive",
+            listen_host="::1",
+            listen_port=0,
+            enable_dht=False,
+        )
+    )
+    client = P2PNode(
+        P2PNodeConfig(
+            role="active",
+            listen_host=None,
+            listen_port=-1,
+            enable_dht=False,
+        )
+    )
+    srv.start()
+    peer_v6.start()
+    client.start()
+    try:
+        assert srv.listen_addrs[0].startswith("/ip6/::1/tcp/"), srv.listen_addrs
+        assert srv.listen_addrs[0].endswith(f"/p2p/{srv.peer_id}")
+
+        resp_c = client.rpc_call(
+            srv.peer_id,
+            "ping",
+            b"client",
+            target_addrs=srv.listen_addrs,
+            timeout=10.0,
+        )
+        assert resp_c == b"pong:client"
+
+        resp_p = peer_v6.rpc_call(
+            srv.peer_id,
+            "ping",
+            b"peer",
+            target_addrs=srv.listen_addrs,
+            timeout=10.0,
+        )
+        assert resp_p == b"pong:peer"
+
+        time.sleep(0.2)
+        peer_known = peer_v6.get_peer_addrs(srv.peer_id)
+        assert any(a.startswith("/ip6/::1/tcp/") for a in peer_known), (
+            f"Expected /ip6/::1/tcp/ in peerstore, got {peer_known}"
+        )
+        assert all("/ip6/::/" not in a and "/ip4/0.0.0.0/" not in a for a in peer_known), (
+            f"Wildcard address leaked into peerstore: {peer_known}"
+        )
+    finally:
+        client.stop()
+        peer_v6.stop()
+        srv.stop()
+
+    alive_p2p = [
+        t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("p2p-")
+    ]
+    assert not alive_p2p, f"Dangling p2p Trio threads after shutdown: {alive_p2p}"
+    print("✓ test_ipv6_multiaddr_helpers_listen_advertise_and_identify passed")
+
+
 def main() -> None:
     test_ed25519_identity_persistence()
     test_tls_rpc_echo_8mib_and_error_handling()
     test_circuit_relay_v2_relayed_tls_2mib_payload()
     test_kad_dht_six_localhost_servers_and_client_mode_isolation()
     test_tls_rejects_tampered_peer_id()
+    test_ipv6_multiaddr_helpers_listen_advertise_and_identify()
     print("\nAll Phase 1 py-libp2p transport tests passed!")
 
 
