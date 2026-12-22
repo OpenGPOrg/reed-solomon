@@ -232,6 +232,7 @@ class PassivePeerServer:
             if self.p2p is None or not self.p2p.is_running:
                 break
             try:
+                self.p2p.ensure_relay_reservations(timeout=self.dht_timeout)
                 self.p2p.dht_refresh_and_republish(timeout=self.dht_timeout)
                 self._save_known_peers()
             except Exception as exc:

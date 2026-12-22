@@ -338,6 +338,10 @@ class StorageServicer:
             candidate: Optional[Tuple[str, List[str]]] = initial_target
             last_error = "no candidate available"
 
+            eff_chunk_timeout = max(
+                self.chunk_timeout,
+                min(300.0, 30.0 + len(chunk_bytes) / (128 * 1024)),
+            )
             while candidate is not None:
                 cand_pid, cand_addrs = candidate
                 req = storage_pb2.StoreChunkRequest(
@@ -352,7 +356,7 @@ class StorageServicer:
                         "StoreChunk",
                         req.SerializeToString(),
                         target_addrs=cand_addrs,
-                        timeout=self.chunk_timeout,
+                        timeout=eff_chunk_timeout,
                     )
                     resp = storage_pb2.StoreChunkResponse.FromString(raw_resp)
                     if resp.success:

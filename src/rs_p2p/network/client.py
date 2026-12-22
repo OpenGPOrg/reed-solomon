@@ -193,6 +193,11 @@ class ActiveNodeClient:
         serializer = get_serializer(serializer_name)
         serialized_bytes = serializer.serialize(activation_payload, metadata=metadata)
         metadata_json = json.dumps(metadata or {})
+        if timeout is None:
+            rpc_timeout = max(
+                self.rpc_timeout,
+                min(300.0, 60.0 + len(serialized_bytes) / (128 * 1024)),
+            )
 
         req = storage_pb2.StoreCheckpointRequest(
             checkpoint_id=chk_id,
@@ -205,8 +210,13 @@ class ActiveNodeClient:
         req_bytes = req.SerializeToString()
 
         tried_pids: set[str] = set()
+        failed_coordinators = 0
+        max_coordinators = 3
+        abort_failover = False
         last_error = "no attempts executed"
         for force_discovery in (False, True):
+            if abort_failover or failed_coordinators >= max_coordinators:
+                break
             if force_discovery:
                 candidates = [
                     cand
@@ -223,6 +233,8 @@ class ActiveNodeClient:
                 )
 
             for peer_id, addrs in candidates:
+                if abort_failover or failed_coordinators >= max_coordinators:
+                    break
                 tried_pids.add(peer_id)
                 try:
                     raw_resp = self.p2p.rpc_call(
@@ -242,13 +254,19 @@ class ActiveNodeClient:
                             len(manifest.get("chunks", [])),
                         )
                         return manifest
+                    failed_coordinators += 1
                     last_error = resp.error_message or "StoreCheckpoint returned success=False"
                     logger.warning(
-                        "Passive relay %s failed storing [%s]: %s",
+                        "Passive relay %s failed storing [%s] (%d/%d): %s",
                         peer_id,
                         chk_id,
+                        failed_coordinators,
+                        max_coordinators,
                         last_error,
                     )
+                    if force_discovery and "Insufficient distinct peers" in last_error:
+                        abort_failover = True
+                        break
                 except Exception as exc:
                     last_error = str(exc)
                     logger.warning(

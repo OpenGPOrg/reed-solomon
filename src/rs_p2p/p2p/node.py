@@ -446,6 +446,7 @@ class P2PNode:
         self._bound_tcp_port: int = 0
         self._listen_addrs: List[str] = []
         self._relayed_addrs: List[str] = []
+        self._relay_last_reserved: Dict[str, float] = {}
 
         (
             self._eff_listen_proto,
@@ -1108,7 +1109,48 @@ class P2PNode:
         circuit_addr = f"{relay_ma}/p2p-circuit/p2p/{self._peer_id}"
         if circuit_addr not in self._relayed_addrs:
             self._relayed_addrs.append(circuit_addr)
+        self._relay_last_reserved[relay_addr_str] = time.monotonic()
         return circuit_addr
+
+    def ensure_relay_reservations(self, timeout: float = 15.0) -> List[str]:
+        """Re-reserve Circuit Relay v2 slots if disconnected or past half their TTL."""
+        if (
+            not self.is_running
+            or self._circuit_transport is None
+            or not self.config.relay_addrs
+            or self.config.role == "active"
+        ):
+            return list(self._relayed_addrs)
+
+        limits = self.config.relay_limits or default_relay_limits()
+        refresh_after = max(60.0, float(limits.reservation_ttl) * 0.5)
+
+        async def _ensure() -> List[str]:
+            assert self._host is not None
+            now = time.monotonic()
+            for r_addr in self.config.relay_addrs:
+                ep = (r_addr or "").strip()
+                if not ep:
+                    continue
+                try:
+                    relay_ma = multiaddr.Multiaddr(ep)
+                    relay_pinfo = info_from_p2p_addr(relay_ma)
+                    live = self._has_live_connection(self._host, relay_pinfo.peer_id)
+                    last_ts = self._relay_last_reserved.get(ep, 0.0)
+                    if live and last_ts > 0.0 and (now - last_ts) < refresh_after:
+                        continue
+                    await self._reserve_relay_async(ep)
+                    logger.info("Peer [%s] refreshed relay reservation at %s", self._peer_id, ep)
+                except Exception as exc:
+                    logger.warning(
+                        "Peer [%s] relay re-reservation at %s failed: %s",
+                        self._peer_id,
+                        ep,
+                        exc,
+                    )
+            return list(self._relayed_addrs)
+
+        return self._runner.run(_ensure, timeout=timeout)
 
     def start(self, startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SEC) -> None:
         """Start the py-libp2p host and background services inside a Trio thread."""
@@ -1238,25 +1280,63 @@ class P2PNode:
 
                 self._listen_addrs = self._compute_advertised_listen_addrs(host)
 
+                # Group bootstrap addresses by peer ID and dial distinct peers in parallel
+                # with bounded per-addr (4s) and overall (10s) timeouts so dead entries in
+                # known_peers.json never stall node startup.
+                bootstrap_by_pid: Dict[str, List[str]] = {}
+                ungrouped_bootstrap: List[str] = []
                 for b_addr in self.config.bootstrap_addrs:
                     ep = (b_addr or "").strip()
                     if not ep:
                         continue
                     try:
-                        await self._connect_multiaddr_async(ep, add_to_dht=True)
-                    except Exception as exc:
+                        pid_str = str(multiaddr.Multiaddr(ep).get_peer_id() or "")
+                    except Exception:
+                        pid_str = ""
+                    if pid_str:
+                        bootstrap_by_pid.setdefault(pid_str, []).append(ep)
+                    else:
+                        ungrouped_bootstrap.append(ep)
+
+                async def _dial_bootstrap_group(addrs: List[str]) -> None:
+                    for ep in _order_multiaddrs(addrs):
+                        try:
+                            with trio.move_on_after(4.0) as addr_scope:
+                                await self._connect_multiaddr_async(ep, add_to_dht=True)
+                                return
+                            if addr_scope.cancelled_caught:
+                                logger.warning(
+                                    "Peer [%s] bootstrap connect to %s timed out after 4.0s",
+                                    self._peer_id,
+                                    ep,
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "Peer [%s] bootstrap connect to %s failed: %s",
+                                self._peer_id,
+                                ep,
+                                exc,
+                            )
+
+                if bootstrap_by_pid or ungrouped_bootstrap:
+                    with trio.move_on_after(10.0) as boot_scope:
+                        async with trio.open_nursery() as boot_nursery:
+                            for addrs in bootstrap_by_pid.values():
+                                boot_nursery.start_soon(_dial_bootstrap_group, addrs)
+                            for ep in ungrouped_bootstrap:
+                                boot_nursery.start_soon(_dial_bootstrap_group, [ep])
+                    if boot_scope.cancelled_caught:
                         logger.warning(
-                            "Peer [%s] bootstrap connect to %s failed: %s",
+                            "Peer [%s] bootstrap phase capped at 10.0s; continuing startup",
                             self._peer_id,
-                            ep,
-                            exc,
                         )
 
                 if dht is not None and (self.config.bootstrap_addrs or self.config.relay_addrs):
                     try:
-                        await dht.peer_routing.find_closest_peers_network(
-                            host.get_id().to_bytes(), count=20
-                        )
+                        with trio.move_on_after(5.0):
+                            await dht.peer_routing.find_closest_peers_network(
+                                host.get_id().to_bytes(), count=20
+                            )
                     except Exception as exc:
                         logger.debug("Initial DHT peer discovery skipped/failed: %s", exc)
 
