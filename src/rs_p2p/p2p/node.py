@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack, asynccontextmanager
+import ctypes
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
 import logging
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
@@ -53,6 +55,81 @@ R = TypeVar("R")
 def _is_wildcard_multiaddr(addr: str) -> bool:
     """Return True for unroutable wildcard bind multiaddrs (0.0.0.0 or ::)."""
     return "/ip4/0.0.0.0/" in addr or "/ip6/::/" in addr
+
+
+def _resolve_darwin_libssl() -> ctypes.CDLL:
+    """Resolve OpenSSL's SSL_CTX_set_verify on macOS without loading /usr/lib/libssl.dylib."""
+    import _ssl
+
+    def _try_load(target: Optional[str]) -> Optional[ctypes.CDLL]:
+        try:
+            lib = ctypes.CDLL(target)
+        except OSError:
+            return None
+        return lib if hasattr(lib, "SSL_CTX_set_verify") else None
+
+    ssl_file = getattr(_ssl, "__file__", None)
+    if ssl_file:
+        lib = _try_load(str(ssl_file))
+        if lib is not None:
+            return lib
+
+    # uv / python-build-standalone statically links OpenSSL into libpython; dlopen(NULL)
+    # resolves SSL_CTX_set_verify from the exact ABI-matched OpenSSL build in-process.
+    lib = _try_load(None)
+    if lib is not None:
+        return lib
+
+    bundled_candidates: List[Path] = [
+        Path(sys.base_prefix) / "lib" / "libssl.3.dylib",
+        Path(sys.base_prefix) / "lib" / "libssl.dylib",
+    ]
+    if ssl_file:
+        ssl_path = Path(ssl_file).resolve()
+        bundled_candidates.append(ssl_path.parent / "libssl.3.dylib")
+        if len(ssl_path.parents) > 1:
+            bundled_candidates.append(ssl_path.parents[1] / "libssl.3.dylib")
+
+    for candidate_path in bundled_candidates:
+        if candidate_path.is_file():
+            lib = _try_load(str(candidate_path))
+            if lib is not None:
+                return lib
+
+    darwin_candidates = (
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libssl.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.dylib",
+        "/opt/homebrew/lib/libssl.3.dylib",
+        "/usr/local/lib/libssl.3.dylib",
+        "/opt/local/lib/openssl3/libssl.3.dylib",
+        "/opt/local/lib/libssl.3.dylib",
+    )
+    for candidate in darwin_candidates:
+        if Path(candidate).is_file():
+            lib = _try_load(candidate)
+            if lib is not None:
+                return lib
+
+    raise RuntimeError(
+        "Could not locate an OpenSSL library exporting SSL_CTX_set_verify on macOS "
+        "(refusing bare 'libssl.dylib' to avoid Apple LibreSSL/libcrypto SIGABRT). "
+        "Install OpenSSL 3 (`brew install openssl@3`) or use a CPython build exporting "
+        "SSL_CTX_set_verify."
+    )
+
+
+def _patch_darwin_libssl() -> None:
+    """Prevent py-libp2p's openssl_verify from falling through to Apple's /usr/lib/libssl.dylib."""
+    if sys.platform != "darwin":
+        return
+    from libp2p.security.tls import openssl_verify
+
+    if getattr(openssl_verify, "_opengp_darwin_patched", False):
+        return
+    openssl_verify._load_libssl = _resolve_darwin_libssl
+    openssl_verify._opengp_darwin_patched = True  # type: ignore[attr-defined]
 
 
 def parse_host_proto(host: str, *, allow_dns: bool = False) -> Tuple[str, str]:
@@ -617,6 +694,7 @@ class P2PNode:
 
         @asynccontextmanager
         async def _lifecycle(nursery: trio.Nursery):
+            _patch_darwin_libssl()
             kp = load_or_create_keypair(self.config.key_path)
             sec_opt = {TLS_PROTOCOL_ID: TLSTransport(libp2p_keypair=kp)}
             host = libp2p.new_host(

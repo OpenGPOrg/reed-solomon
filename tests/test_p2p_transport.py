@@ -545,6 +545,98 @@ def test_ipv6_multiaddr_helpers_listen_advertise_and_identify() -> None:
     print("✓ test_ipv6_multiaddr_helpers_listen_advertise_and_identify passed")
 
 
+def test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl() -> None:
+    import types
+    from unittest.mock import patch
+
+    from libp2p.security.tls import openssl_verify
+    import rs_p2p.p2p.node as node_mod
+
+    sentinel_inproc = types.SimpleNamespace(SSL_CTX_set_verify=object())
+    sentinel_sslfile = types.SimpleNamespace(SSL_CTX_set_verify=object())
+
+    # Case 1: uv / python-build-standalone (_ssl has no __file__, CDLL(None) exports symbol)
+    calls_1: list[object] = []
+
+    def _cdll_case1(target: object) -> object:
+        calls_1.append(target)
+        if target is None:
+            return sentinel_inproc
+        raise OSError(f"unexpected load: {target!r}")
+
+    fake_ssl_builtin = types.SimpleNamespace()
+    with patch.dict(sys.modules, {"_ssl": fake_ssl_builtin}), patch.object(
+        node_mod.ctypes, "CDLL", side_effect=_cdll_case1
+    ):
+        assert node_mod._resolve_darwin_libssl() is sentinel_inproc
+    assert calls_1 == [None], f"Expected only CDLL(None), got {calls_1}"
+    assert "libssl.dylib" not in calls_1 and "ssl" not in calls_1
+
+    # Case 2: dynamically linked _ssl.__file__ is preferred first
+    calls_2: list[object] = []
+
+    def _cdll_case2(target: object) -> object:
+        calls_2.append(target)
+        if target == "/fake/_ssl.so":
+            return sentinel_sslfile
+        raise OSError(f"unexpected load: {target!r}")
+
+    fake_ssl_dyn = types.SimpleNamespace(__file__="/fake/_ssl.so")
+    with patch.dict(sys.modules, {"_ssl": fake_ssl_dyn}), patch.object(
+        node_mod.ctypes, "CDLL", side_effect=_cdll_case2
+    ):
+        assert node_mod._resolve_darwin_libssl() is sentinel_sslfile
+    assert calls_2 == ["/fake/_ssl.so"], f"Expected only /fake/_ssl.so, got {calls_2}"
+
+    # Case 3: no OpenSSL found -> raises RuntimeError and never attempts bare libssl.dylib / ssl
+    calls_3: list[object] = []
+
+    def _cdll_case3(target: object) -> object:
+        calls_3.append(target)
+        return types.SimpleNamespace()  # missing SSL_CTX_set_verify
+
+    with patch.dict(sys.modules, {"_ssl": fake_ssl_builtin}), patch.object(
+        node_mod.ctypes, "CDLL", side_effect=_cdll_case3
+    ), patch.object(node_mod.Path, "is_file", return_value=False):
+        try:
+            node_mod._resolve_darwin_libssl()
+            raise AssertionError("Expected RuntimeError when no OpenSSL library found")
+        except RuntimeError as exc:
+            assert "brew install openssl@3" in str(exc)
+    assert "libssl.dylib" not in calls_3 and "ssl" not in calls_3
+    assert "libssl.3.dylib" not in calls_3
+
+    # Case 4: _patch_darwin_libssl is a no-op on linux and idempotent on darwin
+    orig_loader = openssl_verify._load_libssl
+    had_flag = hasattr(openssl_verify, "_opengp_darwin_patched")
+    orig_flag = getattr(openssl_verify, "_opengp_darwin_patched", False)
+    try:
+        if had_flag:
+            delattr(openssl_verify, "_opengp_darwin_patched")
+        with patch.object(node_mod.sys, "platform", "linux"):
+            node_mod._patch_darwin_libssl()
+        assert openssl_verify._load_libssl is orig_loader
+        assert not getattr(openssl_verify, "_opengp_darwin_patched", False)
+
+        with patch.object(node_mod.sys, "platform", "darwin"):
+            node_mod._patch_darwin_libssl()
+            assert openssl_verify._load_libssl is node_mod._resolve_darwin_libssl
+            assert getattr(openssl_verify, "_opengp_darwin_patched", False) is True
+            # Second call is idempotent
+            sentinel_fn = lambda: None  # noqa: E731
+            openssl_verify._load_libssl = sentinel_fn  # type: ignore[assignment]
+            node_mod._patch_darwin_libssl()
+            assert openssl_verify._load_libssl is sentinel_fn
+    finally:
+        openssl_verify._load_libssl = orig_loader
+        if had_flag:
+            openssl_verify._opengp_darwin_patched = orig_flag  # type: ignore[attr-defined]
+        elif hasattr(openssl_verify, "_opengp_darwin_patched"):
+            delattr(openssl_verify, "_opengp_darwin_patched")
+
+    print("✓ test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl passed")
+
+
 def main() -> None:
     test_ed25519_identity_persistence()
     test_tls_rpc_echo_8mib_and_error_handling()
@@ -552,6 +644,7 @@ def main() -> None:
     test_kad_dht_six_localhost_servers_and_client_mode_isolation()
     test_tls_rejects_tampered_peer_id()
     test_ipv6_multiaddr_helpers_listen_advertise_and_identify()
+    test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl()
     print("\nAll Phase 1 py-libp2p transport tests passed!")
 
 
