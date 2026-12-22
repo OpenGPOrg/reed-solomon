@@ -546,67 +546,103 @@ def test_ipv6_multiaddr_helpers_listen_advertise_and_identify() -> None:
 
 
 def test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl() -> None:
+    import ssl
     import types
     from unittest.mock import patch
 
     from libp2p.security.tls import openssl_verify
     import rs_p2p.p2p.node as node_mod
 
-    sentinel_inproc = types.SimpleNamespace(SSL_CTX_set_verify=object())
-    sentinel_sslfile = types.SimpleNamespace(SSL_CTX_set_verify=object())
+    def _fake_lib(banner: bytes, *, has_verify: bool = True) -> types.SimpleNamespace:
+        ns = types.SimpleNamespace(OpenSSL_version=lambda _t: banner)
+        if has_verify:
+            ns.SSL_CTX_set_verify = object()
+        return ns
 
-    # Case 1: uv / python-build-standalone (_ssl has no __file__, CDLL(None) exports symbol)
+    py_banner = "OpenSSL 3.5.9 29 Sep 2026"
+    lib_exact = _fake_lib(py_banner.encode("utf-8"))
+    lib_libressl = _fake_lib(b"LibreSSL 3.3.6")
+    lib_homebrew = _fake_lib(b"OpenSSL 3.5.0 8 Apr 2025")
+    fake_ssl_builtin = types.SimpleNamespace()
+    fake_ssl_dyn = types.SimpleNamespace(__file__="/fake/_ssl.so")
+    homebrew_path = "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"
+
+    # Case 1 (regression): CDLL(None) resolving to Apple LibreSSL 3.3.6 MUST be rejected
     calls_1: list[object] = []
 
-    def _cdll_case1(target: object) -> object:
+    def _cdll_libressl(target: object) -> object:
         calls_1.append(target)
         if target is None:
-            return sentinel_inproc
+            return lib_libressl
         raise OSError(f"unexpected load: {target!r}")
 
-    fake_ssl_builtin = types.SimpleNamespace()
     with patch.dict(sys.modules, {"_ssl": fake_ssl_builtin}), patch.object(
-        node_mod.ctypes, "CDLL", side_effect=_cdll_case1
+        ssl, "OPENSSL_VERSION", py_banner
+    ), patch.object(node_mod.ctypes, "CDLL", side_effect=_cdll_libressl), patch.object(
+        node_mod.Path, "is_file", return_value=False
     ):
-        assert node_mod._resolve_darwin_libssl() is sentinel_inproc
+        try:
+            node_mod._resolve_darwin_libssl()
+            raise AssertionError("Expected RuntimeError rejecting LibreSSL CDLL(None)")
+        except RuntimeError as exc:
+            assert "python@3.12" in str(exc)
     assert calls_1 == [None], f"Expected only CDLL(None), got {calls_1}"
     assert "libssl.dylib" not in calls_1 and "ssl" not in calls_1
 
-    # Case 2: dynamically linked _ssl.__file__ is preferred first
+    # Case 2: exact-match CDLL(None) matching Python's OpenSSL_version(0) is accepted
     calls_2: list[object] = []
 
-    def _cdll_case2(target: object) -> object:
+    def _cdll_exact(target: object) -> object:
         calls_2.append(target)
-        if target == "/fake/_ssl.so":
-            return sentinel_sslfile
+        if target is None:
+            return lib_exact
         raise OSError(f"unexpected load: {target!r}")
 
-    fake_ssl_dyn = types.SimpleNamespace(__file__="/fake/_ssl.so")
-    with patch.dict(sys.modules, {"_ssl": fake_ssl_dyn}), patch.object(
-        node_mod.ctypes, "CDLL", side_effect=_cdll_case2
-    ):
-        assert node_mod._resolve_darwin_libssl() is sentinel_sslfile
-    assert calls_2 == ["/fake/_ssl.so"], f"Expected only /fake/_ssl.so, got {calls_2}"
+    with patch.dict(sys.modules, {"_ssl": fake_ssl_builtin}), patch.object(
+        ssl, "OPENSSL_VERSION", py_banner
+    ), patch.object(node_mod.ctypes, "CDLL", side_effect=_cdll_exact):
+        assert node_mod._resolve_darwin_libssl() is lib_exact
+    assert calls_2 == [None], f"Expected only CDLL(None), got {calls_2}"
 
-    # Case 3: no OpenSSL found -> raises RuntimeError and never attempts bare libssl.dylib / ssl
+    # Case 3: dynamically linked _ssl.__file__ is preferred first without calling CDLL(None)
     calls_3: list[object] = []
 
-    def _cdll_case3(target: object) -> object:
+    def _cdll_dyn(target: object) -> object:
         calls_3.append(target)
-        return types.SimpleNamespace()  # missing SSL_CTX_set_verify
+        if target == "/fake/_ssl.so":
+            return lib_exact
+        raise OSError(f"unexpected load: {target!r}")
+
+    with patch.dict(sys.modules, {"_ssl": fake_ssl_dyn}), patch.object(
+        ssl, "OPENSSL_VERSION", py_banner
+    ), patch.object(node_mod.ctypes, "CDLL", side_effect=_cdll_dyn):
+        assert node_mod._resolve_darwin_libssl() is lib_exact
+    assert calls_3 == ["/fake/_ssl.so"], f"Expected only /fake/_ssl.so, got {calls_3}"
+
+    # Case 4: Homebrew OpenSSL 3 fallback is selected when CDLL(None) is LibreSSL
+    calls_4: list[object] = []
+
+    def _cdll_homebrew(target: object) -> object:
+        calls_4.append(target)
+        if target is None:
+            return lib_libressl
+        if target == homebrew_path:
+            return lib_homebrew
+        raise OSError(f"unexpected load: {target!r}")
+
+    def _is_file_homebrew(path_obj: node_mod.Path) -> bool:
+        return str(path_obj) == homebrew_path
 
     with patch.dict(sys.modules, {"_ssl": fake_ssl_builtin}), patch.object(
-        node_mod.ctypes, "CDLL", side_effect=_cdll_case3
-    ), patch.object(node_mod.Path, "is_file", return_value=False):
-        try:
-            node_mod._resolve_darwin_libssl()
-            raise AssertionError("Expected RuntimeError when no OpenSSL library found")
-        except RuntimeError as exc:
-            assert "brew install openssl@3" in str(exc)
-    assert "libssl.dylib" not in calls_3 and "ssl" not in calls_3
-    assert "libssl.3.dylib" not in calls_3
+        ssl, "OPENSSL_VERSION", py_banner
+    ), patch.object(node_mod.ctypes, "CDLL", side_effect=_cdll_homebrew), patch.object(
+        node_mod.Path, "is_file", autospec=True, side_effect=_is_file_homebrew
+    ):
+        assert node_mod._resolve_darwin_libssl() is lib_homebrew
+    assert calls_4 == [None, homebrew_path], f"Unexpected calls: {calls_4}"
+    assert "libssl.dylib" not in calls_4 and "ssl" not in calls_4
 
-    # Case 4: _patch_darwin_libssl is a no-op on linux and idempotent on darwin
+    # Case 5: _patch_darwin_libssl is a no-op on linux and idempotent on darwin
     orig_loader = openssl_verify._load_libssl
     had_flag = hasattr(openssl_verify, "_opengp_darwin_patched")
     orig_flag = getattr(openssl_verify, "_opengp_darwin_patched", False)

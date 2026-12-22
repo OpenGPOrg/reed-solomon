@@ -57,26 +57,73 @@ def _is_wildcard_multiaddr(addr: str) -> bool:
     return "/ip4/0.0.0.0/" in addr or "/ip6/::/" in addr
 
 
-def _resolve_darwin_libssl() -> ctypes.CDLL:
-    """Resolve OpenSSL's SSL_CTX_set_verify on macOS without loading /usr/lib/libssl.dylib."""
-    import _ssl
+def _openssl_version_banner(lib: ctypes.CDLL) -> str:
+    """Return OpenSSL_version(0) string for a loaded SSL library, or '' if unavailable."""
+    fn = getattr(lib, "OpenSSL_version", None)
+    if not callable(fn):
+        return ""
+    try:
+        fn.argtypes = [ctypes.c_int]
+        fn.restype = ctypes.c_char_p
+        raw = fn(0)
+        return raw.decode("utf-8", errors="ignore").strip() if raw else ""
+    except Exception:
+        return ""
 
-    def _try_load(target: Optional[str]) -> Optional[ctypes.CDLL]:
+
+def _version_vendor_and_major(banner: str) -> Tuple[str, str]:
+    """Extract (vendor, major) from e.g. 'OpenSSL 3.5.9 29 Sep 2026' or 'LibreSSL 3.3.6'."""
+    parts = (banner or "").strip().split()
+    if len(parts) < 2:
+        return ("", "")
+    vendor = parts[0]
+    major = parts[1].split(".", 1)[0]
+    return (vendor, major)
+
+
+def _resolve_darwin_libssl() -> ctypes.CDLL:
+    """Resolve ABI-compatible OpenSSL SSL_CTX_set_verify on macOS, rejecting LibreSSL."""
+    import _ssl
+    import ssl
+
+    py_banner = ssl.OPENSSL_VERSION
+    py_vendor, py_major = _version_vendor_and_major(py_banner)
+
+    def _try_load(target: Optional[str], *, require_exact: bool = False) -> Optional[ctypes.CDLL]:
         try:
             lib = ctypes.CDLL(target)
         except OSError:
             return None
-        return lib if hasattr(lib, "SSL_CTX_set_verify") else None
+        if not hasattr(lib, "SSL_CTX_set_verify"):
+            return None
+        lib_banner = _openssl_version_banner(lib)
+        lib_vendor, lib_major = _version_vendor_and_major(lib_banner)
+        if require_exact:
+            if not lib_banner or lib_banner != py_banner:
+                return None
+        else:
+            if py_vendor and (lib_vendor != py_vendor or lib_major != py_major):
+                return None
+            if lib_banner and py_banner and lib_banner != py_banner:
+                logger.warning(
+                    "macOS libssl version '%s' differs from Python '%s'; "
+                    "if TLS instability occurs, recreate .venv with Homebrew Python "
+                    "(`uv venv --python /opt/homebrew/bin/python3.12`).",
+                    lib_banner,
+                    py_banner,
+                )
+        return lib
 
     ssl_file = getattr(_ssl, "__file__", None)
     if ssl_file:
-        lib = _try_load(str(ssl_file))
+        lib = _try_load(str(ssl_file), require_exact=False)
         if lib is not None:
             return lib
 
-    # uv / python-build-standalone statically links OpenSSL into libpython; dlopen(NULL)
-    # resolves SSL_CTX_set_verify from the exact ABI-matched OpenSSL build in-process.
-    lib = _try_load(None)
+    # Only accept dlopen(NULL) if its OpenSSL_version(0) matches CPython's ssl.OPENSSL_VERSION
+    # exactly; uv's standalone macOS Python hides OpenSSL symbols, causing CDLL(None) to hit
+    # Apple's ABI-incompatible /usr/lib/libssl.48.dylib (LibreSSL 3.3.6).
+    lib = _try_load(None, require_exact=True)
     if lib is not None:
         return lib
 
@@ -92,7 +139,7 @@ def _resolve_darwin_libssl() -> ctypes.CDLL:
 
     for candidate_path in bundled_candidates:
         if candidate_path.is_file():
-            lib = _try_load(str(candidate_path))
+            lib = _try_load(str(candidate_path), require_exact=False)
             if lib is not None:
                 return lib
 
@@ -108,15 +155,17 @@ def _resolve_darwin_libssl() -> ctypes.CDLL:
     )
     for candidate in darwin_candidates:
         if Path(candidate).is_file():
-            lib = _try_load(candidate)
+            lib = _try_load(candidate, require_exact=False)
             if lib is not None:
                 return lib
 
     raise RuntimeError(
-        "Could not locate an OpenSSL library exporting SSL_CTX_set_verify on macOS "
-        "(refusing bare 'libssl.dylib' to avoid Apple LibreSSL/libcrypto SIGABRT). "
-        "Install OpenSSL 3 (`brew install openssl@3`) or use a CPython build exporting "
-        "SSL_CTX_set_verify."
+        f"Could not locate a macOS OpenSSL library matching Python's '{py_banner}' "
+        "(uv's standalone macOS Python statically hides OpenSSL symbols, and Apple's "
+        "system LibreSSL is ABI-incompatible). Recommended fix:\n"
+        "  brew install python@3.12 && rm -rf .venv && "
+        "uv venv --python /opt/homebrew/bin/python3.12 && uv sync\n"
+        "Alternative (if matching OpenSSL 3.x ABI): brew install openssl@3"
     )
 
 
