@@ -230,7 +230,11 @@ class ActiveNodeClient:
     ) -> Tuple[Any, Dict[str, Any]]:
         """Recover checkpoint activation directly from any k surviving passive peers."""
         dht_key = f"/{NS_STORAGE_INDEX}/{checkpoint_id}"
-        raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+        try:
+            raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+        except TimeoutError as exc:
+            logger.warning("Initial DHT lookup timed out for [%s]: %s", checkpoint_id, exc)
+            raw_manifest = None
         if not raw_manifest and self.seed_endpoints:
             reconnected = False
             for ep in self.seed_endpoints:
@@ -245,7 +249,11 @@ class ActiveNodeClient:
                 except Exception:
                     continue
             if reconnected:
-                raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+                try:
+                    raw_manifest = self.p2p.dht_get_value(dht_key, timeout=15.0)
+                except TimeoutError as exc:
+                    logger.warning("Retry DHT lookup timed out for [%s]: %s", checkpoint_id, exc)
+                    raw_manifest = None
         if not raw_manifest:
             raise FileNotFoundError(
                 f"Checkpoint manifest not found in DHT storage_index for id: {checkpoint_id}"

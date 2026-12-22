@@ -49,6 +49,11 @@ RpcHandler = Callable[[bytes], bytes]
 R = TypeVar("R")
 
 
+def _is_wildcard_multiaddr(addr: str) -> bool:
+    """Return True for unroutable wildcard bind multiaddrs (0.0.0.0 or ::)."""
+    return "/ip4/0.0.0.0/" in addr or "/ip6/::/" in addr
+
+
 def make_dht_target_key(seed: str | bytes) -> bytes:
     """Create a 34-byte SHA-256 multihash target key compatible with py-libp2p FIND_NODE."""
     raw = seed.encode("utf-8") if isinstance(seed, str) else bytes(seed)
@@ -240,10 +245,42 @@ class P2PNode:
         raw_addrs = [str(a) for a in host.get_addrs()]
         adv = (self.config.advertise_host or "").strip()
         if not adv or adv == self.config.listen_host:
-            return raw_addrs
+            non_wild = [a for a in raw_addrs if not _is_wildcard_multiaddr(a)]
+            return non_wild if non_wild else raw_addrs
         src_prefix = f"/ip4/{self.config.listen_host}/"
         dst_prefix = f"/ip4/{adv}/"
-        return [a.replace(src_prefix, dst_prefix, 1) for a in raw_addrs]
+        rewritten = [a.replace(src_prefix, dst_prefix, 1) for a in raw_addrs]
+        non_wild = [a for a in rewritten if not _is_wildcard_multiaddr(a)]
+        return non_wild if non_wild else rewritten
+
+    def _install_advertised_addrs_hook(self, host: Any) -> None:
+        """Rewrite/filter wildcard bind addresses returned by host.get_addrs().
+
+        py-libp2p Identify (/ipfs/id/1.0.0) and KadDHT read host.get_addrs() directly;
+        without this hook, binding --host 0.0.0.0 with --advertise-host <IP> leaks
+        unroutable /ip4/0.0.0.0/tcp/... addresses to peers.
+        """
+        orig_get_addrs = host.get_addrs
+        adv = (self.config.advertise_host or "").strip()
+        src_prefix = f"/ip4/{self.config.listen_host}/"
+        dst_prefix = f"/ip4/{adv}/" if adv else ""
+
+        def _advertised_get_addrs() -> List[multiaddr.Multiaddr]:
+            raw = orig_get_addrs() or []
+            rewritten: List[multiaddr.Multiaddr] = []
+            seen: set[str] = set()
+            for ma in raw:
+                s = str(ma)
+                if adv and adv != self.config.listen_host and src_prefix in s:
+                    s = s.replace(src_prefix, dst_prefix, 1)
+                if s in seen:
+                    continue
+                seen.add(s)
+                rewritten.append(multiaddr.Multiaddr(s))
+            non_wild = [ma for ma in rewritten if not _is_wildcard_multiaddr(str(ma))]
+            return non_wild if non_wild else rewritten
+
+        host.get_addrs = _advertised_get_addrs  # type: ignore[method-assign]
 
     def _install_client_isolation_guard(self, host: Any, dht: KadDHT) -> None:
         """Ensure DHTMode.CLIENT peers never enter passive SERVER routing tables."""
@@ -520,6 +557,7 @@ class P2PNode:
             if should_serve_rpc:
                 host.set_stream_handler(self.config.rpc_protocol, self._handle_rpc_stream)
 
+            self._install_advertised_addrs_hook(host)
             listen_maddrs = self._build_listen_maddrs()
             async with AsyncExitStack() as stack:
                 await stack.enter_async_context(host.run(listen_addrs=listen_maddrs))
@@ -628,10 +666,12 @@ class P2PNode:
     def _collect_peer_addrs_locked(self, pid: ID, extra_addrs: Optional[Sequence[str]] = None) -> List[str]:
         assert self._host is not None
         pid_str = str(pid)
-        raw: List[str] = list(extra_addrs or [])
+        raw: List[str] = [a for a in (extra_addrs or []) if not _is_wildcard_multiaddr(a)]
         try:
             for ma in self._host.get_peerstore().addrs(pid):
                 s = str(ma)
+                if _is_wildcard_multiaddr(s):
+                    continue
                 if f"/p2p/{pid_str}" not in s:
                     s = f"{s}/p2p/{pid_str}"
                 raw.append(s)
@@ -1099,9 +1139,14 @@ class P2PNode:
         self._runner.run(_put, timeout=timeout)
 
     def dht_get_value(
-        self, key: str, quorum: int = 0, timeout: float = 15.0
+        self, key: str, quorum: int = 1, timeout: float = 15.0
     ) -> Optional[bytes]:
-        """Retrieve a namespaced record from KadDHT."""
+        """Retrieve a namespaced record from KadDHT.
+
+        Defaults to quorum=1 so KadDHT.get_value() returns and cancels
+        outstanding dials to blackholed/offline peers as soon as a valid
+        record is received.
+        """
         if self._dht is None:
             raise RuntimeError("KadDHT is disabled on this P2PNode")
 
@@ -1140,6 +1185,7 @@ class P2PNode:
             return [
                 f"{ma}/p2p/{peer_id}" if f"/p2p/{peer_id}" not in str(ma) else str(ma)
                 for ma in pinfo.addrs
+                if not _is_wildcard_multiaddr(str(ma))
             ]
 
         return self._runner.run(_find_peer, timeout=timeout)
