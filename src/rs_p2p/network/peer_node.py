@@ -14,6 +14,7 @@ from typing import List, Optional, Sequence
 from ..config import (
     DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
     DEFAULT_DHT_TIMEOUT_SEC,
+    DEFAULT_ENABLE_QUIC,
     DEFAULT_P2P_PORT,
     DEFAULT_STARTUP_TIMEOUT_SEC,
     DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
@@ -72,6 +73,7 @@ class PassivePeerServer:
         max_peers_per_subnet: int = DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
         enable_dcutr: bool = True,
         enable_autonat: bool = True,
+        enable_quic: bool = DEFAULT_ENABLE_QUIC,
         enable_random_walk: bool = False,
         rpc_timeout: float = DEFAULT_STORE_CHUNK_TIMEOUT_SEC,
         dht_timeout: float = DEFAULT_DHT_TIMEOUT_SEC,
@@ -86,6 +88,7 @@ class PassivePeerServer:
         self.max_peers_per_subnet = int(max_peers_per_subnet)
         self.enable_dcutr = bool(enable_dcutr)
         self.enable_autonat = bool(enable_autonat)
+        self.enable_quic = bool(enable_quic)
         self.enable_random_walk = bool(enable_random_walk)
         self.rpc_timeout = float(rpc_timeout)
         self.dht_timeout = float(dht_timeout)
@@ -278,6 +281,7 @@ class PassivePeerServer:
             enable_relay_client=True,
             enable_dcutr=self.enable_dcutr,
             enable_autonat=self.enable_autonat,
+            enable_quic=self.enable_quic,
             enable_rpc_server=True,
         )
         self.p2p = P2PNode(cfg)

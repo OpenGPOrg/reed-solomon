@@ -673,6 +673,83 @@ def test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl() -> None:
     print("✓ test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl passed")
 
 
+def test_ipv6_quic_listen_advertise_rpc_and_psk_guard() -> None:
+    """Verify IPv6 QUIC listen/advertise rewrite, direct QUIC RPC, and PSK safety."""
+    server = P2PNode(
+        P2PNodeConfig(
+            role="passive",
+            listen_host="::",
+            listen_port=0,
+            advertise_host="::1",
+            enable_dht=False,
+            enable_quic=True,
+            enable_dcutr=False,
+            enable_autonat=False,
+        )
+    )
+    server.register_rpc_handler("Ping", lambda raw: b"pong:" + raw)
+    server.start()
+    try:
+        addrs = server.listen_addrs
+        assert any("/ip6/::1/tcp/" in a for a in addrs), f"Missing IPv6 TCP addr: {addrs}"
+        quic_addrs = [a for a in addrs if "/ip6/::1/udp/" in a and "/quic-v1/" in a]
+        assert quic_addrs, f"Missing IPv6 QUIC addr: {addrs}"
+        assert all("/ip6/::/" not in a for a in addrs), f"Wildcard :: leaked: {addrs}"
+        assert server.bound_quic_port > 0
+
+        client = P2PNode(
+            P2PNodeConfig(
+                role="active",
+                listen_host=None,
+                listen_port=-1,
+                enable_dht=False,
+                enable_quic=True,
+                enable_relay_client=False,
+                enable_dcutr=False,
+                enable_autonat=False,
+                enable_rpc_server=False,
+            )
+        )
+        client.start()
+        try:
+            resp = client.rpc_call(
+                server.peer_id,
+                "Ping",
+                b"ipv6-quic",
+                target_addrs=[quic_addrs[0]],
+                timeout=10.0,
+            )
+            assert resp == b"pong:ipv6-quic", f"Unexpected QUIC RPC response: {resp!r}"
+        finally:
+            client.stop()
+    finally:
+        server.stop()
+
+    # PSK guard: QUIC must automatically disable when PSK is configured
+    psk_node = P2PNode(
+        P2PNodeConfig(
+            role="passive",
+            listen_host="::",
+            listen_port=0,
+            advertise_host="::1",
+            psk="0" * 64,
+            enable_dht=False,
+            enable_quic=True,
+            enable_dcutr=False,
+            enable_autonat=False,
+        )
+    )
+    psk_node.start()
+    try:
+        assert not psk_node._effective_enable_quic
+        assert psk_node.bound_quic_port == 0
+        assert all("/quic" not in a for a in psk_node.listen_addrs), psk_node.listen_addrs
+    finally:
+        psk_node.stop()
+
+    print("✓ test_ipv6_quic_listen_advertise_rpc_and_psk_guard passed")
+
+
 def main() -> None:
     test_ed25519_identity_persistence()
     test_tls_rpc_echo_8mib_and_error_handling()
@@ -681,6 +758,7 @@ def main() -> None:
     test_tls_rejects_tampered_peer_id()
     test_ipv6_multiaddr_helpers_listen_advertise_and_identify()
     test_darwin_libssl_loader_prefers_cpython_and_avoids_bare_libssl()
+    test_ipv6_quic_listen_advertise_rpc_and_psk_guard()
     print("\nAll Phase 1 py-libp2p transport tests passed!")
 
 

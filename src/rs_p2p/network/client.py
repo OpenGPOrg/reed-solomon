@@ -16,6 +16,7 @@ from ..config import (
     DEFAULT_CONNECT_TIMEOUT_SEC,
     DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
     DEFAULT_DHT_TIMEOUT_SEC,
+    DEFAULT_ENABLE_QUIC,
     DEFAULT_GET_CHUNK_TIMEOUT_SEC,
     DEFAULT_K,
     DEFAULT_M,
@@ -63,6 +64,7 @@ class ActiveNodeClient:
         psk: Optional[str] = None,
         max_peers_per_subnet: int = DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
         enable_dcutr: bool = False,
+        enable_quic: bool = DEFAULT_ENABLE_QUIC,
         rpc_timeout: float = DEFAULT_STORE_CHECKPOINT_TIMEOUT_SEC,
         chunk_timeout: float = DEFAULT_GET_CHUNK_TIMEOUT_SEC,
         restore_timeout: float = DEFAULT_RESTORE_TIMEOUT_SEC,
@@ -102,6 +104,7 @@ class ActiveNodeClient:
                 enable_relay_client=False,  # Outbound-only client dials /p2p-circuit without reserving inbound relay slots
                 enable_dcutr=enable_dcutr,
                 enable_autonat=False,
+                enable_quic=enable_quic,
                 enable_rpc_server=False,
             )
         )

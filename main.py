@@ -28,6 +28,7 @@ from rs_p2p import (
     ActiveNodeClient,
     PassivePeerServer,
 )
+from rs_p2p.config import DEFAULT_ENABLE_QUIC
 
 
 def run_p2p_demo(k: int = DEFAULT_K, m: int = DEFAULT_M):
@@ -64,6 +65,12 @@ def main():
     seed_p.add_argument("--psk", default=None, help="Optional private network PSK")
     seed_p.add_argument("--dir", default=None, help="Directory to store chunks, peer.key & DHT state")
     seed_p.add_argument(
+        "--quic",
+        action="store_true",
+        default=DEFAULT_ENABLE_QUIC,
+        help="Enable QUIC/UDP transport alongside TCP for IPv4/IPv6 DCUtR UDP hole punching",
+    )
+    seed_p.add_argument(
         "--timeout",
         type=float,
         default=None,
@@ -80,6 +87,12 @@ def main():
     peer_p.add_argument("--relays", nargs="*", default=[], help="Circuit Relay v2 multiaddrs")
     peer_p.add_argument("--psk", default=None, help="Optional private network PSK")
     peer_p.add_argument("--dir", default=None, help="Directory to store chunks, peer.key & DHT state")
+    peer_p.add_argument(
+        "--quic",
+        action="store_true",
+        default=DEFAULT_ENABLE_QUIC,
+        help="Enable QUIC/UDP transport alongside TCP for IPv4/IPv6 DCUtR UDP hole punching",
+    )
     peer_p.add_argument(
         "--timeout",
         type=float,
@@ -98,6 +111,12 @@ def main():
     store_p.add_argument("-m", type=int, default=DEFAULT_M, help="Parity chunks (m)")
     store_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
     store_p.add_argument(
+        "--quic",
+        action="store_true",
+        default=DEFAULT_ENABLE_QUIC,
+        help="Enable QUIC/UDP transport alongside TCP for IPv4/IPv6 DCUtR UDP hole punching",
+    )
+    store_p.add_argument(
         "--timeout",
         type=float,
         default=None,
@@ -112,6 +131,12 @@ def main():
     restore_p.add_argument("--psk", default=None, help="Optional private network PSK")
     restore_p.add_argument("--out", required=True, help="Path to write restored data")
     restore_p.add_argument("--serializer", default="tensor", choices=["tensor", "raw", "json"])
+    restore_p.add_argument(
+        "--quic",
+        action="store_true",
+        default=DEFAULT_ENABLE_QUIC,
+        help="Enable QUIC/UDP transport alongside TCP for IPv4/IPv6 DCUtR UDP hole punching",
+    )
     restore_p.add_argument(
         "--timeout",
         type=float,
@@ -134,6 +159,12 @@ def main():
         help="Max bytes transferred per circuit",
     )
     relay_p.add_argument("--psk", default=None, help="Optional private network PSK")
+    relay_p.add_argument(
+        "--quic",
+        action="store_true",
+        default=DEFAULT_ENABLE_QUIC,
+        help="Enable QUIC/UDP transport alongside TCP for IPv4/IPv6 DCUtR UDP hole punching",
+    )
 
     args = parser.parse_args()
 
@@ -153,6 +184,7 @@ def main():
             advertise_host=args.advertise_host,
             relay_addrs=args.relays,
             psk=args.psk,
+            enable_quic=args.quic,
             **timeout_kwargs,
         )
         server.start(seed_endpoints=args.seeds, relay_addrs=args.relays)
@@ -175,6 +207,7 @@ def main():
             advertise_host=args.advertise_host,
             relay_addrs=args.relays,
             psk=args.psk,
+            enable_quic=args.quic,
             **timeout_kwargs,
         )
         server.start(seed_endpoints=args.seeds, relay_addrs=args.relays)
@@ -201,6 +234,7 @@ def main():
             seed_endpoints=args.seeds,
             relay_addrs=args.relays,
             psk=args.psk,
+            enable_quic=args.quic,
             **timeout_kwargs,
         )
         try:
@@ -238,6 +272,7 @@ def main():
             seed_endpoints=args.seeds,
             relay_addrs=args.relays,
             psk=args.psk,
+            enable_quic=args.quic,
             **timeout_kwargs,
         )
         try:
@@ -276,6 +311,7 @@ def main():
             key_path=relay_dir / "peer.key",
             relay_limits=limits,
             psk=args.psk,
+            enable_quic=args.quic,
         )
         relay.start()
         print(f"Circuit Relay v2 node running (PeerID: {relay.peer_id})")

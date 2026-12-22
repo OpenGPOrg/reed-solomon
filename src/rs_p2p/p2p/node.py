@@ -36,6 +36,7 @@ from ..config import (
     DEFAULT_CONNECT_TIMEOUT_SEC,
     DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
     DEFAULT_DHT_TIMEOUT_SEC,
+    DEFAULT_ENABLE_QUIC,
     DEFAULT_GET_CHUNK_TIMEOUT_SEC,
     DEFAULT_RELAY_MAX_CIRCUIT_BYTES,
     DEFAULT_RELAY_MAX_CIRCUIT_CONNS,
@@ -230,6 +231,44 @@ def _patch_darwin_libssl() -> None:
     openssl_verify._opengp_darwin_patched = True  # type: ignore[attr-defined]
 
 
+_QUIC_IPV6_PATCHED = False
+
+
+def _patch_pylibp2p_quic_ipv6() -> None:
+    """Normalize 4-tuple IPv6 UDP addresses to 2-tuple (ip, port) for py-libp2p 0.8.3 + aioquic.
+
+    On Linux/macOS IPv6 UDP sockets, recvfrom() returns (host, port, flowinfo, scope_id).
+    py-libp2p 0.8.3's QUICListener._promote_pending_connection unpacks `host, port = addr`
+    and aioquic expects 2-tuple network path addresses.
+    """
+    global _QUIC_IPV6_PATCHED
+    if _QUIC_IPV6_PATCHED:
+        return
+    try:
+        from aioquic.quic.connection import QuicConnection as _AioQuicConn
+        from libp2p.transport.quic.listener import QUICListener
+    except Exception:
+        return
+
+    orig_promote = QUICListener._promote_pending_connection
+
+    async def _patched_promote(self: Any, quic_conn: Any, addr: Any, destination_connection_id: bytes) -> Any:
+        if isinstance(addr, tuple) and len(addr) > 2:
+            addr = (addr[0], addr[1])
+        return await orig_promote(self, quic_conn, addr, destination_connection_id)
+
+    orig_recv_dgram = _AioQuicConn.receive_datagram
+
+    def _patched_recv_dgram(self: Any, data: bytes, addr: Any, now: float) -> Any:
+        if isinstance(addr, tuple) and len(addr) > 2:
+            addr = (addr[0], addr[1])
+        return orig_recv_dgram(self, data, addr, now)
+
+    QUICListener._promote_pending_connection = _patched_promote  # type: ignore[method-assign]
+    _AioQuicConn.receive_datagram = _patched_recv_dgram  # type: ignore[method-assign]
+    _QUIC_IPV6_PATCHED = True
+
+
 def parse_host_proto(host: str, *, allow_dns: bool = False) -> Tuple[str, str]:
     """Parse an IPv4/IPv6 literal (or optional DNS hostname) into (multiaddr_proto, canonical_value)."""
     cleaned = (host or "").strip()
@@ -322,6 +361,7 @@ class P2PNodeConfig:
     enable_relay_client: bool = True
     enable_dcutr: bool = True
     enable_autonat: bool = True
+    enable_quic: bool = DEFAULT_ENABLE_QUIC
     relay_limits: Optional[RelayLimits] = None
     rpc_protocol: str = P2P_STORAGE_PROTOCOL
     enable_rpc_server: Optional[bool] = None
@@ -494,6 +534,16 @@ class P2PNode:
         return addrs[0] if addrs else ""
 
     @property
+    def _effective_enable_quic(self) -> bool:
+        """Enable QUIC/UDP transport unless disabled or PSK is set (QUIC uses native TLS 1.3)."""
+        if not self.config.enable_quic:
+            return False
+        if self.config.psk:
+            logger.debug("QUIC transport disabled on role=%s because PSK is configured", self.config.role)
+            return False
+        return True
+
+    @property
     def bound_tcp_port(self) -> int:
         for addr_str in self._listen_addrs:
             try:
@@ -504,6 +554,20 @@ class P2PNode:
                 continue
         return self._bound_tcp_port
 
+    @property
+    def bound_quic_port(self) -> int:
+        for addr_str in self._listen_addrs:
+            try:
+                ma = multiaddr.Multiaddr(addr_str)
+                names = {p.name for p in ma.protocols()}
+                if "udp" in names and ("quic-v1" in names or "quic" in names):
+                    val = ma.value_for_protocol("udp")
+                    if val is not None:
+                        return int(val)
+            except Exception:
+                continue
+        return 0
+
     def register_rpc_handler(self, method: str, handler: RpcHandler) -> None:
         with self._handlers_lock:
             self._rpc_handlers[method] = handler
@@ -511,11 +575,19 @@ class P2PNode:
     def _build_listen_maddrs(self) -> List[multiaddr.Multiaddr]:
         if self._eff_listen_proto is None or self._eff_listen_ip is None:
             return []
-        return [
+        port = int(self.config.listen_port)
+        maddrs = [
             multiaddr.Multiaddr(
-                f"/{self._eff_listen_proto}/{self._eff_listen_ip}/tcp/{int(self.config.listen_port)}"
+                f"/{self._eff_listen_proto}/{self._eff_listen_ip}/tcp/{port}"
             )
         ]
+        if self._effective_enable_quic:
+            maddrs.append(
+                multiaddr.Multiaddr(
+                    f"/{self._eff_listen_proto}/{self._eff_listen_ip}/udp/{port}/quic-v1"
+                )
+            )
+        return maddrs
 
     def _build_relay_roles(self) -> RelayRole:
         roles = RelayRole.STOP
@@ -563,10 +635,21 @@ class P2PNode:
                                 host_val = ipaddress.ip_address(host_val).compressed
                             except ValueError:
                                 pass
-                        if tcp_port is not None and host_val == listen_ip:
-                            new_ma = multiaddr.Multiaddr(
-                                f"/{adv_proto}/{adv_val}/tcp/{tcp_port}"
-                            )
+                        if host_val == listen_ip:
+                            if tcp_port is not None:
+                                new_ma = multiaddr.Multiaddr(
+                                    f"/{adv_proto}/{adv_val}/tcp/{tcp_port}"
+                                )
+                            elif "udp" in names and ("quic-v1" in names or "quic" in names):
+                                try:
+                                    udp_port = ma.value_for_protocol("udp")
+                                except Exception:
+                                    udp_port = None
+                                if udp_port is not None:
+                                    quic_proto = "quic-v1" if "quic-v1" in names else "quic"
+                                    new_ma = multiaddr.Multiaddr(
+                                        f"/{adv_proto}/{adv_val}/udp/{udp_port}/{quic_proto}"
+                                    )
                 key = str(new_ma)
                 if key not in seen:
                     seen.add(key)
@@ -1035,12 +1118,15 @@ class P2PNode:
         @asynccontextmanager
         async def _lifecycle(nursery: trio.Nursery):
             _patch_darwin_libssl()
+            if self._effective_enable_quic:
+                _patch_pylibp2p_quic_ipv6()
             kp = load_or_create_keypair(self.config.key_path)
             sec_opt = {TLS_PROTOCOL_ID: TLSTransport(libp2p_keypair=kp)}
             host = libp2p.new_host(
                 key_pair=kp,
                 sec_opt=sec_opt,
                 psk=self.config.psk,
+                enable_quic=self._effective_enable_quic,
                 bootstrap_allow_ipv6=True,
                 addrs_factory=self._build_addrs_factory(),
             )
@@ -1784,6 +1870,7 @@ class P2PRelayServer(P2PNode):
         psk: Optional[str] = None,
         enable_dht: bool = False,
         dht_max_peers_per_subnet: int = DEFAULT_DHT_MAX_PEERS_PER_SUBNET,
+        enable_quic: bool = DEFAULT_ENABLE_QUIC,
     ) -> None:
         super().__init__(
             P2PNodeConfig(
@@ -1799,6 +1886,7 @@ class P2PRelayServer(P2PNode):
                 enable_relay_client=True,
                 enable_dcutr=True,
                 enable_autonat=True,
+                enable_quic=enable_quic,
                 relay_limits=relay_limits or default_relay_limits(),
                 enable_rpc_server=False,
             )

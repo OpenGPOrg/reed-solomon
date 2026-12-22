@@ -56,3 +56,11 @@ DEFAULT_STORE_CHECKPOINT_TIMEOUT_SEC = _env_float("RS_P2P_STORE_CHECKPOINT_TIMEO
 DEFAULT_GET_CHUNK_TIMEOUT_SEC = _env_float("RS_P2P_GET_CHUNK_TIMEOUT_SEC", 25.0)
 DEFAULT_RESTORE_TIMEOUT_SEC = _env_float("RS_P2P_RESTORE_TIMEOUT_SEC", 45.0)
 DEFAULT_DELETE_CHUNK_TIMEOUT_SEC = _env_float("RS_P2P_DELETE_CHUNK_TIMEOUT_SEC", 10.0)
+
+# Opt-in QUIC/UDP transport alongside TCP for IPv4/IPv6 DCUtR UDP hole punching
+DEFAULT_ENABLE_QUIC = os.environ.get("RS_P2P_ENABLE_QUIC", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
